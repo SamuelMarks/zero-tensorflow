@@ -14,7 +14,14 @@ from zero_tensorflow._typing import (
     as_operand,
 )
 from zero_tensorflow.array_ops import _to_float, _to_int, _to_py_data
-from zero_tensorflow.core_tensor import Tensor, Variable, _to_tensor, _wrap_tensor, to_dtype
+from zero_tensorflow.core_tensor import (
+    Tensor,
+    Variable,
+    _int_shape,
+    _to_tensor,
+    _wrap_tensor,
+    to_dtype,
+)
 from zero_tensorflow.dtypes import DType
 from zero_tensorflow.ragged import RaggedTensor
 from zero_tensorflow.sparse import SparseTensor
@@ -173,14 +180,14 @@ def import_graph_def(
     return target_graph
 
 
-class init_scope:
+class _InitScopeContext:
     """Context manager lifting operations out of function-building graphs."""
 
-    def __enter__(self) -> init_scope:
+    def __enter__(self) -> _InitScopeContext:
         """Enter the `init_scope` context.
 
         Returns:
-            init_scope: Active context manager instance.
+            _InitScopeContext: Active context manager instance.
         """
         return self
 
@@ -198,6 +205,15 @@ class init_scope:
             exc_tb: Traceback if raised, else None.
         """
         del exc_type, exc_val, exc_tb
+
+
+def init_scope() -> _InitScopeContext:
+    """Create a context manager lifting operations out of function-building graphs.
+
+    Returns:
+        _InitScopeContext: Context manager instance for lifted graph initialization.
+    """
+    return _InitScopeContext()
 
 
 def is_symbolic_tensor(tensor: Tensor | TensorOperand | _SymbolicFlagProtocol) -> bool:
@@ -390,14 +406,14 @@ def size(
             shape_metadata=(),
         )
     prev_tracing = _tracer.is_tracing
-    prev_eager = _compiler_config.eager_mode
     _tracer.is_tracing = False
+    prev_eager = _compiler_config.eager_mode
     _compiler_config.eager_mode = True
     try:
         return Tensor(count, dtype=target_dt)
     finally:
-        _tracer.is_tracing = prev_tracing
         _compiler_config.eager_mode = prev_eager
+        _tracer.is_tracing = prev_tracing
 
 
 def space_to_batch_nd(
@@ -455,24 +471,26 @@ def space_to_batch_nd(
         spatial_axis = axis_idx + 1
         pad_before, pad_after = pad_pairs[axis_idx]
         if pad_before > 0 or pad_after > 0:
+            cur_shape = _int_shape(cur)
             parts: list[msc_core.Tensor] = []
             if pad_before > 0:
-                b_sh = list(cur.shape)
+                b_sh = list(cur_shape)
                 b_sh[spatial_axis] = pad_before
                 parts.append(msc_ops.zeros(tuple(b_sh), dtype=cur.dtype))
             parts.append(cur)
             if pad_after > 0:
-                a_sh = list(cur.shape)
+                a_sh = list(cur_shape)
                 a_sh[spatial_axis] = pad_after
                 parts.append(msc_ops.zeros(tuple(a_sh), dtype=cur.dtype))
-            cur = _k_ops.concatenate(parts, axis=spatial_axis)
+            cur = _to_tensor(_k_ops.concatenate(parts, axis=spatial_axis))
 
-    batch_size = cur.shape[0]
-    padded_spatial = list(cur.shape[1 : 1 + m_dims])
-    rem_shape = list(cur.shape[1 + m_dims :])
+    cur_final_shape = _int_shape(cur)
+    batch_size = cur_final_shape[0]
+    padded_spatial = list(cur_final_shape[1 : 1 + m_dims])
+    rem_shape = list(cur_final_shape[1 + m_dims :])
 
     split_shape: list[int] = [batch_size]
-    for p_len, b_len in zip(padded_spatial, b_shape):
+    for p_len, b_len in zip(padded_spatial, b_shape, strict=False):
         split_shape.extend([p_len // b_len, b_len])
     split_shape.extend(rem_shape)
 
@@ -484,8 +502,8 @@ def space_to_batch_nd(
     transposed = _k_ops.transpose(reshaped, perm)
 
     final_batch = batch_size * int(math.prod(b_shape))
-    final_spatial = [p_len // b_len for p_len, b_len in zip(padded_spatial, b_shape)]
-    final_shape = (final_batch, *final_spatial, *rem_shape)
+    final_spatial = [p_len // b_len for p_len, b_len in zip(padded_spatial, b_shape, strict=False)]
+    final_shape = [final_batch, *final_spatial, *rem_shape]
     return _wrap_tensor(_k_ops.reshape(transposed, final_shape))
 
 

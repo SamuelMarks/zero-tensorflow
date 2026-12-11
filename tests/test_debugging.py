@@ -164,9 +164,13 @@ def test_debugging() -> None:
         """Helper tensor returning a non-numeric dtype."""
 
         @property
-        def dtype(self) -> None:
-            """Return None dtype."""
-            return None
+        def dtype(self) -> tf.DType:
+            """Return non-numeric string dtype.
+
+            Returns:
+                tf.DType: String data type.
+            """
+            return tf.string
 
     assert debugging.is_numeric_tensor(_CustomNonNumericTensor(1.0)) is False
     assert debugging._flatten_floats("non_num") == []
@@ -177,7 +181,11 @@ def test_debugging() -> None:
         """Helper implementing `NumpyConvertibleProtocol`."""
 
         def numpy(self) -> list[float]:
-            """Return list of floats."""
+            """Return list of floats.
+
+            Returns:
+                list[float]: `[1.0, 2.0]`.
+            """
             return [1.0, 2.0]
 
     assert debugging._infer_shape(_NumpyOnly()) == (2,)

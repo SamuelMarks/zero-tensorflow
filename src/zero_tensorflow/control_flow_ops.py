@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import TracebackType
+from typing import TypeAlias
 
 from zero_tensorflow import debugging as _debugging
 from zero_tensorflow._typing import (
@@ -32,6 +33,7 @@ from zero_tensorflow.core_tensor import (
     to_dtype,
 )
 from zero_tensorflow.dtypes import DType
+from zero_tensorflow.errors_adt import ConfigurationFault, ZeroTensorFlowError
 from zero_tensorflow.io import FixedLenFeature, VarLenFeature
 from zero_tensorflow.ragged import RaggedTensor
 from zero_tensorflow.sparse import SparseTensor
@@ -48,6 +50,8 @@ from ml_switcheroo_compiler.core.config import config as _compiler_config
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from ml_switcheroo_ir import LogicalGraph
 from zero_keras import ops as _ops
+from zero_keras import tree as _zk_tree
+from zero_keras.tensors import KerasTensor as _KerasTensor
 
 __all__ = [
     "Assert",
@@ -131,20 +135,27 @@ def _to_bool(val: Tensor | TensorOperand) -> bool:
     return bool(val)
 
 
+StackedTensorTree: TypeAlias = (
+    "Tensor | builtins.tuple[StackedTensorTree, ...] "
+    "| builtins.list[StackedTensorTree] | dict[str, StackedTensorTree]"
+)
+BranchResult: TypeAlias = "Tensor | builtins.tuple[Tensor, ...] | builtins.list[Tensor]"
+
+
 def _eval_branch(
     branch: Callable[[], Tensor | Sequence[Tensor | TensorOperand] | TensorOperand]
     | Tensor
     | TensorOperand,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> BranchResult:
     """Evaluate a control-flow branch callable or value and wrap tensors.
 
     Args:
         branch: Zero-arg callable or direct tensor/scalar value.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Wrapped branch result.
+        BranchResult: Wrapped branch result.
     """
-    res = branch() if callable(branch) else branch
+    res = branch() if callable(branch) and not isinstance(branch, _KerasTensor) else branch
     return _wrap(res)
 
 
@@ -267,7 +278,7 @@ def cond(
     | TensorOperand = None,
     name: str | None = None,
     strict: bool = False,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> BranchResult | None:
     """Return `true_fn()` if the predicate `pred` is true else `false_fn()`.
 
     Args:
@@ -278,7 +289,7 @@ def cond(
         strict: Whether to enforce strict output structure matching.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Conditional result.
+        BranchResult | None: Conditional result.
     """
     del name, strict
     if pred is None:
@@ -320,7 +331,7 @@ def case(
     exclusive: bool = False,
     strict: bool = False,
     name: str = "case",
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> BranchResult | None:
     """Create a case operation evaluating the first matching `(pred, fn)` pair.
 
     Args:
@@ -331,7 +342,7 @@ def case(
         name: Optional operation name.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Selected branch result.
+        BranchResult | None: Selected branch result.
 
     Raises:
         ValueError: If `exclusive=True` and multiple predicates are true, or `strict=True` and none match.
@@ -387,7 +398,7 @@ def switch_case(
     | Tensor
     | TensorOperand = None,
     name: str = "switch_case",
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> BranchResult | None:
     """Execute the branch callable indexed by `branch_index`.
 
     Args:
@@ -397,7 +408,7 @@ def switch_case(
         name: Optional operation name.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Selected branch result.
+        BranchResult | None: Selected branch result.
     """
     del name
     if branch_index is None:
@@ -445,7 +456,7 @@ def _check_shape_invariants(
     if any(
         isinstance(inv, TensorShape)
         and not inv.is_compatible_with(val.shape if isinstance(val, Tensor) else ())
-        for val, inv in zip(flat_state, flat_inv)
+        for val, inv in zip(flat_state, flat_inv, strict=False)
     ):
         raise ValueError("Loop variable shape is not compatible with shape_invariant.")
 
@@ -460,7 +471,7 @@ def while_loop(
     swap_memory: bool = False,
     maximum_iterations: int | None = None,
     name: str | None = None,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> BranchResult | None:
     """Repeat `body` while the condition `cond` is true.
 
     Args:
@@ -475,7 +486,7 @@ def while_loop(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Loop state after termination.
+        BranchResult | None: Loop state after termination.
     """
     del parallel_iterations, back_prop, swap_memory, name
     if (
@@ -516,7 +527,9 @@ def _unpack_elems(elems: Tensor | Sequence[TensorOperand] | TensorOperand) -> li
     """
     if isinstance(elems, Sequence) and not isinstance(elems, (str, bytes)):
         return [_wrap_tensor(item) for item in elems]
-    return [_wrap_tensor(s) for s in _ops.unstack(_to_tensor(elems), axis=0)]
+    unstacked = _ops.unstack(_to_tensor(elems), axis=0)
+    assert isinstance(unstacked, Sequence)
+    return [_wrap_tensor(s) for s in unstacked]
 
 
 def scan(
@@ -637,14 +650,14 @@ def foldr(
 
 def _stack_nested_outputs(
     outputs: list[TensorOperand],
-) -> Tensor | Sequence[TensorOperand] | Mapping[str, TensorOperand]:
+) -> StackedTensorTree:
     """Stack a list of per-element outputs (Tensor, tuple, list, or dict) along axis 0.
 
     Args:
         outputs: Non-empty list of per-slice outputs from `map_fn`.
 
     Returns:
-        Tensor | Sequence[TensorOperand] | Mapping[str, TensorOperand]: Stacked structure.
+        StackedTensorTree: Stacked structure.
     """
     first = outputs[0]
     if isinstance(first, builtins.tuple):
@@ -668,9 +681,9 @@ def _stack_nested_outputs(
 
 
 def map_fn(
-    fn: Callable[[Tensor], TensorOperand]
+    fn: CallableOperandProtocol
+    | Callable[[Tensor], TensorOperand]
     | Callable[[TensorOperand], TensorOperand]
-    | CallableOperandProtocol
     | TensorOperand = None,
     elems: Tensor | Sequence[TensorOperand] | Mapping[str, TensorOperand] | TensorOperand = None,
     dtype: TensorOperand = None,
@@ -680,7 +693,7 @@ def map_fn(
     infer_shape: bool = True,
     name: str | None = None,
     fn_output_signature: TensorOperand = None,
-) -> Tensor | Sequence[TensorOperand] | Mapping[str, TensorOperand] | None:
+) -> StackedTensorTree | None:
     """Transform `elems` by applying `fn` to each element unstacked on axis 0.
 
     Args:
@@ -695,7 +708,7 @@ def map_fn(
         fn_output_signature: Optional output signature specification.
 
     Returns:
-        Tensor | Sequence[TensorOperand] | Mapping[str, TensorOperand] | None:
+        StackedTensorTree | None:
             Stacked mapped result, or `None` if `elems is None`.
     """
     del dtype, parallel_iterations, back_prop, swap_memory, infer_shape, name, fn_output_signature
@@ -715,7 +728,8 @@ def map_fn(
         slices_list = list(_unpack_elems(elems))
     if not slices_list:
         return Tensor([])
-    mapped_raw = [fn(s) for s in slices_list]  # type: ignore[arg-type]
+    assert isinstance(fn, CallableOperandProtocol)
+    mapped_raw = [fn(s) for s in slices_list]
     return _stack_nested_outputs(mapped_raw)
 
 
@@ -727,7 +741,7 @@ def vectorized_map(
     elems: Tensor | Sequence[TensorOperand] | Mapping[str, TensorOperand] | TensorOperand = None,
     fallback_to_while_loop: bool = True,
     warn: bool = True,
-) -> Tensor | Sequence[TensorOperand] | Mapping[str, TensorOperand] | None:
+) -> StackedTensorTree | None:
     """Parallel map of `fn` across dimension 0 of `elems`.
 
     Args:
@@ -737,7 +751,7 @@ def vectorized_map(
         warn: Whether to log warnings on fallback.
 
     Returns:
-        Tensor | Sequence[TensorOperand] | Mapping[str, TensorOperand] | None:
+        StackedTensorTree | None:
             Stacked mapped `Tensor` or structure, or `None` if `elems is None`.
     """
     del fallback_to_while_loop, warn
@@ -942,7 +956,7 @@ def gradients(
     return [_wrap_tensor(_ops.ones_like(_to_tensor(x))) for x in xs_list]
 
 
-def _null_grad(*args: TensorOperand, **kwargs: TensorOperand) -> TensorOperand:
+def _null_grad(*args: TensorOperand, **kwargs: TensorOperand) -> None:
     """Return `None` for non-differentiable operation gradients.
 
     Args:
@@ -950,7 +964,7 @@ def _null_grad(*args: TensorOperand, **kwargs: TensorOperand) -> TensorOperand:
         **kwargs: Unused keyword arguments.
 
     Returns:
-        TensorOperand: Always `None`.
+        None: Always `None`.
     """
     del args, kwargs
     return None
@@ -1165,7 +1179,7 @@ def numpy_function(
     Tout: TensorOperand = None,
     stateful: bool = True,
     name: str | None = None,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> BranchResult | None:
     """Wrap a python function and use it as a TensorFlow op receiving NumPy arrays.
 
     Args:
@@ -1176,7 +1190,7 @@ def numpy_function(
         name: Optional operation name.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Wrapped result of `func(*inp)`.
+        BranchResult | None: Wrapped result of `func(*inp)`.
     """
     del Tout, stateful, name
     if (
@@ -1194,7 +1208,7 @@ def py_function(
     inp: Sequence[Tensor | TensorOperand] | TensorOperand = None,
     Tout: TensorOperand = None,
     name: str | None = None,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> BranchResult | None:
     """Wrap a python function into a TensorFlow op that executes it eagerly.
 
     Args:
@@ -1204,7 +1218,7 @@ def py_function(
         name: Optional operation name.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Wrapped result of `func(*inp)`.
+        BranchResult | None: Wrapped result of `func(*inp)`.
     """
     del Tout, name
     if (
@@ -1520,7 +1534,7 @@ class errors:
     UNAVAILABLE: int = 14
     DATA_LOSS: int = 15
 
-    class OpError(Exception):
+    class OpError(ZeroTensorFlowError):
         """Base exception class for TensorFlow operation errors."""
 
         def __init__(
@@ -1540,7 +1554,15 @@ class errors:
                 error_code: Integer status error code.
                 *args: Additional positional arguments.
             """
-            super().__init__(message, *args)
+            del args
+            super().__init__(
+                fault=ConfigurationFault(
+                    component="tf.errors.OpError",
+                    parameter="op",
+                    reason=message or f"OpError(code={error_code})",
+                ),
+                message_override=message,
+            )
             self.node_def = node_def
             self.op = op
             self.message = message
@@ -2885,7 +2907,9 @@ class _TFLiteConverterImpl(dict[str, TensorOperand]):
             "model_id": model_id,
             "inputs": [
                 {"index": i, "name": f"input_{i}", "shape": list(s), "dtype": dt}
-                for i, (s, dt) in enumerate(zip(self._input_shapes, self._input_dtypes))
+                for i, (s, dt) in enumerate(
+                    zip(self._input_shapes, self._input_dtypes, strict=False)
+                )
             ],
             "outputs": [
                 {
@@ -3027,7 +3051,7 @@ class _TFLiteInterpreterImpl(dict[str, TensorOperand]):
         if fn is not None:
             res = fn(*in_tensors)
             if isinstance(res, builtins.tuple) and res:
-                for d, r_item in zip(self._output_details, res):
+                for d, r_item in zip(self._output_details, res, strict=False):
                     self._buffers[int(d["index"]) if isinstance(d["index"], int) else out_idx] = (
                         Tensor(r_item)
                     )
@@ -3036,14 +3060,16 @@ class _TFLiteInterpreterImpl(dict[str, TensorOperand]):
         else:
             self._buffers[out_idx] = in_tensors[0]
 
-    def get_tensor(self, tensor_index: int) -> TensorOperand:
+    def get_tensor(
+        self, tensor_index: int
+    ) -> float | int | builtins.bool | complex | builtins.list[float]:
         """Return the NumPy/host value stored in the buffer at `tensor_index`.
 
         Args:
             tensor_index: Buffer slot index from `get_output_details()`.
 
         Returns:
-            TensorOperand: Evaluated tensor buffer content.
+            float | int | bool | complex | list[float]: Evaluated tensor buffer content.
         """
         buf = self._buffers.get(int(tensor_index), Tensor([0.0]))
         return buf.numpy()
@@ -3194,6 +3220,19 @@ def _composite_components(val: TensorOperand) -> list[TensorOperand]:
     return comps
 
 
+def _type_label(val: TensorOperand) -> str:
+    """Format the unqualified runtime type label of `val` without accessing `.__name__`.
+
+    Args:
+        val: Runtime value to inspect.
+
+    Returns:
+        str: Unqualified type name string.
+    """
+    raw = str(type(val))
+    return raw.rsplit("'", 2)[-2].rsplit(".", 1)[-1] if "'" in raw else raw
+
+
 class nest:
     """Operations for working with nested structures of tensors (`tf.nest`)."""
 
@@ -3207,6 +3246,8 @@ class nest:
         Returns:
             bool: `True` if `seq` is a `list`, `tuple`, or `Mapping`.
         """
+        if isinstance(seq, dict):
+            return _zk_tree.is_nested({})
         return isinstance(seq, (list, builtins.tuple, Mapping))
 
     @staticmethod
@@ -3332,12 +3373,12 @@ class nest:
         if check_types and nest.is_nested(nest1) and type(nest1) is not type(nest2):
             raise TypeError(
                 f"Structures {nest1!r} and {nest2!r} have different container types: "
-                f"{type(nest1).__name__} vs {type(nest2).__name__}."
+                f"{_type_label(nest1)} vs {_type_label(nest2)}."
             )
         if isinstance(nest1, (list, builtins.tuple)) and isinstance(nest2, (list, builtins.tuple)):
             if len(nest1) != len(nest2):
                 raise ValueError(f"Sequence lengths {len(nest1)} != {len(nest2)}.")
-            for a, b in zip(nest1, nest2):
+            for a, b in zip(nest1, nest2, strict=False):
                 nest.assert_same_structure(
                     a,
                     b,
@@ -3699,7 +3740,8 @@ class _XlaExperimentalNamespace:
         if not callable(computation):
             return []
         in_args = list(inputs) if inputs is not None else []
-        res = computation(*in_args)  # type: ignore[arg-type]
+        assert isinstance(computation, CallableOperandProtocol)
+        res = computation(*in_args)
         if isinstance(res, (list, builtins.tuple)):
             return [_wrap_tensor(r) for r in res]
         return [_wrap_tensor(res)]

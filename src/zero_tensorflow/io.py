@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import csv
 import gzip
+import json
 import os
 import shutil
 import struct
 import zlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from types import TracebackType
 
 from zero_tensorflow._typing import (
@@ -17,22 +19,19 @@ from zero_tensorflow._typing import (
     TensorOperand,
     as_operand,
 )
-from zero_tensorflow.core_tensor import Tensor, _to_tensor, _wrap_tensor
+from zero_tensorflow.core_tensor import Tensor, _to_tensor, _wrap_tensor, to_dtype
 from zero_tensorflow.sparse import SparseTensor
 
 import ml_switcheroo_compiler.core as msc_core
 import ml_switcheroo_compiler.core.dtype as msc_dtype
 import ml_switcheroo_compiler.ops as msc_ops
-from ml_switcheroo_compiler.core.shape import TensorOrScalar
-from ml_switcheroo_compiler.core.tensor import as_tensor_obj
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import ensure_tensor
 from ml_switcheroo_compiler.ops.io import (
     decode_base64 as _decode_base64,
 )
 from ml_switcheroo_compiler.ops.io import (
     decode_bmp as _decode_bmp,
-)
-from ml_switcheroo_compiler.ops.io import (
-    decode_csv as _decode_csv,
 )
 from ml_switcheroo_compiler.ops.io import (
     decode_gif as _decode_gif,
@@ -53,20 +52,12 @@ from ml_switcheroo_compiler.ops.io import (
     gfile_stat as _gfile_stat,
 )
 from ml_switcheroo_compiler.ops.io import (
-    parse_example as _parse_example,
-)
-from ml_switcheroo_compiler.ops.io import (
-    parse_tensor as _parse_tensor,
-)
-from ml_switcheroo_compiler.ops.io import (
     read_file as _read_file,
-)
-from ml_switcheroo_compiler.ops.io import (
-    serialize_tensor as _serialize_tensor,
 )
 from ml_switcheroo_compiler.ops.io import (
     write_file as _write_file,
 )
+from zero_keras import ops as _k_ops
 
 __all__ = [
     "FixedLenFeature",
@@ -206,7 +197,7 @@ def _flatten_int_list(t: Tensor) -> list[int]:
     Returns:
         list[int]: Flattened integer values.
     """
-    reshaped = _wrap_tensor(msc_ops.shape.frontend.reshape(_to_tensor(t), (-1,)))
+    reshaped = _wrap_tensor(_k_ops.reshape(_to_tensor(t), (-1,)))
     arr = as_operand(reshaped.numpy())
     raw_list = arr.tolist() if isinstance(arr, ArrayLikeProtocol) else []
     return (
@@ -333,7 +324,7 @@ def decode_jpeg(
     if sos_idx != -1:
         payload = raw[sos_idx + 4 : -2]
         flat = [int(b) for b in payload[:total]]
-        reshaped = msc_ops.shape.frontend.reshape(
+        reshaped = _k_ops.reshape(
             _to_tensor(flat, dtype=msc_dtype.DType.UInt8),
             (out_h, out_w, out_c),
         )
@@ -557,7 +548,7 @@ def decode_png(
             px = [int(b) for b in row_data[col * in_c : (col + 1) * in_c]]
             padded_px = (px + [px[-1] if px else 0] * out_c)[:out_c]
             pixels.extend(padded_px)
-    reshaped = msc_ops.shape.frontend.reshape(
+    reshaped = _k_ops.reshape(
         _to_tensor(pixels, dtype=msc_dtype.DType.UInt8),
         (h, w, out_c),
     )
@@ -591,7 +582,7 @@ def decode_image(
 
 
 def parse_tensor(
-    serialized: Tensor | TensorOrScalar = b"",
+    serialized: Tensor | OpValue = b"",
     out_type: DTypeLike = None,
     **kwargs: TensorOperand,
 ) -> Tensor:
@@ -606,21 +597,19 @@ def parse_tensor(
         Tensor: Deserialized `Tensor`.
     """
     del kwargs
-    resolved_dtype = out_type if isinstance(out_type, msc_dtype.DType) else msc_dtype.DType.Float32
-    unwrapped: TensorOrScalar = (
-        serialized._tensor
-        if isinstance(serialized, Tensor) and serialized._tensor is not None
-        else (
-            serialized
-            if isinstance(serialized, (int, float, bool, str, bytes, msc_core.Tensor))
-            else b""
-        )
+    target_dt = to_dtype(out_type) if out_type is not None else to_dtype("float32")
+    raw_payload: OpValue = serialized.tolist() if isinstance(serialized, Tensor) else serialized
+    text = (
+        raw_payload.decode("utf-8", errors="replace")
+        if isinstance(raw_payload, bytes)
+        else (raw_payload if isinstance(raw_payload, str) else "0.0")
     )
-    return _wrap_tensor(as_operand(_parse_tensor(as_tensor_obj(unwrapped), resolved_dtype)))
+    decoded = json.loads(text) if text.strip() else 0.0
+    return _wrap_tensor(_to_tensor(as_operand(decoded), dtype=target_dt))
 
 
 def serialize_tensor(
-    tensor: Tensor | TensorOrScalar | TensorOperand = 0.0,
+    tensor: Tensor | OpValue | TensorOperand = 0.0,
     **kwargs: TensorOperand,
 ) -> Tensor:
     """Transform a `Tensor` into a serialized `TensorProto` `Tensor`.
@@ -633,40 +622,262 @@ def serialize_tensor(
         Tensor: Serialized `TensorProto` `Tensor`.
     """
     del kwargs
-    unwrapped: TensorOrScalar = (
-        tensor._tensor
-        if isinstance(tensor, Tensor) and tensor._tensor is not None
-        else (
-            tensor if isinstance(tensor, (int, float, bool, str, bytes, msc_core.Tensor)) else 0.0
-        )
-    )
-    return _wrap_tensor(as_operand(_serialize_tensor(as_tensor_obj(unwrapped))))
+    t_val = tensor if isinstance(tensor, Tensor) else _wrap_tensor(_to_tensor(as_operand(tensor)))
+    return Tensor(json.dumps(t_val.tolist()).encode("utf-8"), dtype="string")
+
+
+def _decode_single_example_record(
+    raw: bytes | str | Tensor | OpValue,
+) -> dict[str, list[int | float | str]]:
+    """Decode one serialized JSON or `tf.train.Example` payload into a normalized feature map.
+
+    Args:
+        raw: Raw serialized bytes, UTF-8 string, or scalar `Tensor`.
+
+    Returns:
+        dict[str, list[int | float | str]]: Mapping from feature name to flat list of scalar values.
+    """
+    if isinstance(raw, Tensor):
+        np_val = raw.numpy()
+        raw_val: OpValue = np_val.item() if isinstance(np_val, ArrayLikeProtocol) else np_val
+    else:
+        raw_val = raw
+
+    if isinstance(raw_val, bytes):
+        text = raw_val.decode("utf-8", errors="replace").strip()
+    elif isinstance(raw_val, str):
+        text = raw_val.strip()
+    else:
+        text = ""
+
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+
+    result: dict[str, list[int | float | str]] = {}
+    for key, entry in parsed.items():
+        k_str = str(key)
+        if isinstance(entry, Mapping):
+            vals: list[int | float | str] = []
+            for field_name in ("float_list", "int64_list", "bytes_list"):
+                sub = entry.get(field_name)
+                if isinstance(sub, Sequence) and not isinstance(sub, (str, bytes)):
+                    for item in sub:
+                        if isinstance(item, (int, float, str)) and not isinstance(item, bool):
+                            vals.append(item)
+            result[k_str] = vals
+        elif isinstance(entry, Sequence) and not isinstance(entry, (str, bytes)):
+            result[k_str] = [
+                item
+                for item in entry
+                if isinstance(item, (int, float, str)) and not isinstance(item, bool)
+            ]
+        elif isinstance(entry, (int, float, str)) and not isinstance(entry, bool):
+            result[k_str] = [entry]
+    return result
+
+
+def _resolve_feature_dtype(
+    spec: FixedLenFeature | FixedLenSequenceFeature | VarLenFeature | SparseFeature | RaggedFeature,
+    pos_index: int = 1,
+) -> str:
+    """Extract normalized dtype name from a feature parsing specification.
+
+    Args:
+        spec: Feature specification object (`FixedLenFeature`, `VarLenFeature`, etc.).
+        pos_index: Positional argument index carrying `dtype` on `spec.args`.
+
+    Returns:
+        str: Normalized dtype string (`"float32"`, `"int64"`, or `"string"`).
+    """
+    raw_dt: TensorOperand = None
+    if "dtype" in spec.kwargs:
+        raw_dt = spec.kwargs["dtype"]
+    elif len(spec.args) > pos_index:
+        raw_dt = spec.args[pos_index]
+    dt_str = str(raw_dt).lower() if raw_dt is not None else "float32"
+    if "int" in dt_str:
+        return "int64"
+    if "str" in dt_str or "byte" in dt_str:
+        return "string"
+    return "float32"
+
+
+def _coerce_feature_value(val: int | float | str, dtype_str: str) -> int | float | str:
+    """Coerce a parsed JSON scalar `val` to the requested feature `dtype_str`.
+
+    Args:
+        val: Raw parsed scalar value.
+        dtype_str: Target dtype string (`"int64"`, `"float32"`, or `"string"`).
+
+    Returns:
+        int | float | str: Coerced scalar value.
+    """
+    if dtype_str == "int64":
+        return int(float(val)) if isinstance(val, (int, float)) else 0
+    if dtype_str == "string":
+        return str(val)
+    return float(val) if isinstance(val, (int, float)) else 0.0
+
+
+def _parse_examples_impl(
+    serialized: Tensor | OpValue,
+    features: Mapping[
+        str,
+        FixedLenFeature
+        | FixedLenSequenceFeature
+        | VarLenFeature
+        | SparseFeature
+        | RaggedFeature
+        | TensorOperand,
+    ]
+    | OpValue,
+    single: bool,
+) -> dict[str, Tensor | SparseTensor]:
+    """Parse scalar or batch serialized `Example` payloads against `features`.
+
+    Args:
+        serialized: Scalar or 1-D sequence/tensor of serialized `Example` records.
+        features: Mapping from feature names to feature specifications.
+        single: `True` for `parse_single_example`, `False` for batched `parse_example`.
+
+    Returns:
+        dict[str, Tensor | SparseTensor]: Parsed dense `Tensor` or `SparseTensor` per feature key.
+    """
+    if not isinstance(features, Mapping) or not features:
+        return {}
+
+    records: list[dict[str, list[int | float | str]]] = []
+    if single:
+        records.append(_decode_single_example_record(serialized))
+    elif isinstance(serialized, Sequence) and not isinstance(serialized, (str, bytes)):
+        records.extend(_decode_single_example_record(item) for item in serialized)
+    elif isinstance(serialized, Tensor) and len(serialized.shape) > 0:
+        raw_items = serialized.tolist()
+        assert isinstance(raw_items, list)
+        records.extend(_decode_single_example_record(item) for item in raw_items)
+    else:
+        records.append(_decode_single_example_record(serialized))
+
+    output: dict[str, Tensor | SparseTensor] = {}
+    for raw_key, spec in features.items():
+        key = str(raw_key)
+        if isinstance(spec, VarLenFeature):
+            dt_str = _resolve_feature_dtype(spec, pos_index=0)
+            indices: list[list[int]] = []
+            flat_vals: list[int | float | str] = []
+            max_cols = 0
+            for row_idx, rec in enumerate(records):
+                row_vals = [_coerce_feature_value(v, dt_str) for v in rec.get(key, [])]
+                max_cols = max(max_cols, len(row_vals))
+                for col_idx, v in enumerate(row_vals):
+                    indices.append([col_idx] if single else [row_idx, col_idx])
+                    flat_vals.append(v)
+            dense_shape = [max_cols] if single else [len(records), max_cols]
+            idx_tensor = (
+                Tensor(indices, dtype="int64")
+                if indices
+                else _wrap_tensor(
+                    msc_ops.zeros((0, 1 if single else 2), dtype=msc_dtype.DType.int64)
+                )
+            )
+            output[key] = SparseTensor(
+                indices=idx_tensor,
+                values=Tensor(flat_vals, dtype=dt_str),
+                dense_shape=Tensor(dense_shape, dtype="int64"),
+            )
+        elif isinstance(
+            spec,
+            (FixedLenFeature, FixedLenSequenceFeature, SparseFeature, RaggedFeature),
+        ):
+            dt_str = _resolve_feature_dtype(spec, pos_index=1)
+            default_raw: TensorOperand = None
+            if isinstance(spec, (FixedLenFeature, FixedLenSequenceFeature)):
+                if "default_value" in spec.kwargs:
+                    default_raw = spec.kwargs["default_value"]
+                elif len(spec.args) > 2:
+                    default_raw = spec.args[2]
+            fallback_list: list[int | float | str]
+            if isinstance(default_raw, Sequence) and not isinstance(default_raw, (str, bytes)):
+                fallback_list = [
+                    _coerce_feature_value(x, dt_str)
+                    for x in default_raw
+                    if isinstance(x, (int, float, str))
+                ]
+            elif isinstance(default_raw, (int, float, str)):
+                fallback_list = [_coerce_feature_value(default_raw, dt_str)]
+            else:
+                fallback_list = [_coerce_feature_value(0, dt_str)]
+
+            rows = [
+                [_coerce_feature_value(v, dt_str) for v in rec.get(key, [])] or list(fallback_list)
+                for rec in records
+            ]
+            if single:
+                row0 = rows[0]
+                val_payload: int | float | str | list[int | float | str] = (
+                    row0[0]
+                    if isinstance(spec, FixedLenFeature)
+                    and spec.kwargs.get("shape") in ((), [], None)
+                    and (len(spec.args) == 0 or spec.args[0] in ((), []))
+                    and len(row0) == 1
+                    else row0
+                )
+                output[key] = Tensor(val_payload, dtype=dt_str)
+            else:
+                output[key] = Tensor(rows, dtype=dt_str)
+        else:
+            output[key] = Tensor([rec.get(key, [0.0]) for rec in records], dtype="float32")
+    return output
 
 
 def parse_example(
-    serialized: TensorOrScalar = b"",
-    features: TensorOrScalar = None,
+    serialized: Tensor | OpValue = b"",
+    features: Mapping[
+        str,
+        FixedLenFeature
+        | FixedLenSequenceFeature
+        | VarLenFeature
+        | SparseFeature
+        | RaggedFeature
+        | TensorOperand,
+    ]
+    | OpValue = None,
     **kwargs: TensorOperand,
-) -> TensorOrScalar:
+) -> dict[str, Tensor | SparseTensor]:
     """Parse `Example` protos into a `dict` of tensors.
 
     Args:
-        serialized: 1-D `string` Tensor of serialized `Example` protos.
+        serialized: 1-D `string` Tensor or sequence of serialized `Example` protos.
         features: Mapping of feature keys to `FixedLenFeature` / `VarLenFeature` specs.
         **kwargs: Additional keyword options.
 
     Returns:
-        TensorOrScalar: Dictionary mapping feature keys to parsed `Tensor`s.
+        dict[str, Tensor | SparseTensor]: Dictionary mapping feature keys to parsed tensors.
     """
     del kwargs
-    return _parse_example(as_tensor_obj(serialized), features)
+    return _parse_examples_impl(serialized, features, single=False)
 
 
 def parse_single_example(
-    serialized: TensorOrScalar = b"",
-    features: TensorOrScalar = None,
+    serialized: Tensor | OpValue = b"",
+    features: Mapping[
+        str,
+        FixedLenFeature
+        | FixedLenSequenceFeature
+        | VarLenFeature
+        | SparseFeature
+        | RaggedFeature
+        | TensorOperand,
+    ]
+    | OpValue = None,
     **kwargs: TensorOperand,
-) -> TensorOrScalar:
+) -> dict[str, Tensor | SparseTensor]:
     """Parse a single `Example` proto into a `dict` of tensors.
 
     Args:
@@ -675,10 +886,10 @@ def parse_single_example(
         **kwargs: Additional keyword options.
 
     Returns:
-        TensorOrScalar: Dictionary mapping feature keys to parsed `Tensor`s.
+        dict[str, Tensor | SparseTensor]: Dictionary mapping feature keys to parsed tensors.
     """
     del kwargs
-    return _parse_example(as_tensor_obj(serialized), features)
+    return _parse_examples_impl(serialized, features, single=True)
 
 
 class FixedLenFeature:
@@ -854,7 +1065,7 @@ class VarLenFeature:
 
 
 def decode_base64(
-    input: Tensor | TensorOrScalar = b"",
+    input: Tensor | OpValue = b"",
     name: str | None = None,
 ) -> Tensor:
     """Decode web-safe base64-encoded strings into a `Tensor`.
@@ -867,12 +1078,12 @@ def decode_base64(
         Tensor: Decoded `Tensor`.
     """
     del name
-    unwrapped: TensorOrScalar = (
+    unwrapped: OpValue = (
         input._tensor
         if isinstance(input, Tensor) and input._tensor is not None
         else (input if isinstance(input, (int, float, bool, str, bytes, msc_core.Tensor)) else b"")
     )
-    return _wrap_tensor(as_operand(_decode_base64(as_tensor_obj(unwrapped))))
+    return _wrap_tensor(as_operand(_decode_base64(ensure_tensor(unwrapped))))
 
 
 def decode_bmp(
@@ -911,7 +1122,7 @@ def decode_bmp(
                 rgb = [px[2], px[1], px[0], *px[3:]] if len(px) >= 3 else px
                 padded_px = (rgb + [rgb[-1] if rgb else 0] * out_c)[:out_c]
                 pixels.extend(padded_px)
-        reshaped = msc_ops.shape.frontend.reshape(
+        reshaped = _k_ops.reshape(
             _to_tensor(pixels, dtype=msc_dtype.DType.UInt8),
             (abs_h, abs_w, out_c),
         )
@@ -952,22 +1163,56 @@ def decode_compressed(
 
 
 def decode_csv(
-    records: TensorOrScalar = b"",
-    record_defaults: TensorOrScalar = None,
+    records: Tensor | OpValue | TensorOperand = b"",
+    record_defaults: Sequence[Tensor | OpValue | TensorOperand] | OpValue = None,
     **kwargs: TensorOperand,
-) -> TensorOrScalar:
+) -> list[Tensor]:
     """Convert CSV records to tensors.
 
     Args:
         records: `string` Tensor where each string is a record/row in the CSV.
         record_defaults: List of `Tensor` objects with default values and types per column.
-        **kwargs: Additional keyword CSV options.
+        **kwargs: Additional keyword CSV options (`field_delim`, `na_value`).
 
     Returns:
-        TensorOrScalar: List of parsed column tensors.
+        list[Tensor]: List of parsed column tensors.
     """
-    del kwargs
-    return _decode_csv(as_tensor_obj(records), record_defaults)
+    raw_delim = kwargs.get("field_delim", ",")
+    delim = raw_delim if isinstance(raw_delim, str) and len(raw_delim) == 1 else ","
+    raw_rec = _wrap_tensor(as_operand(records)).tolist()
+    lines = (
+        [
+            str(item.decode("utf-8", errors="replace") if isinstance(item, bytes) else item)
+            for item in raw_rec
+        ]
+        if isinstance(raw_rec, list)
+        else [
+            str(
+                raw_rec.decode("utf-8", errors="replace") if isinstance(raw_rec, bytes) else raw_rec
+            )
+        ]
+    )
+    defaults_seq = (
+        list(record_defaults)
+        if isinstance(record_defaults, Sequence) and not isinstance(record_defaults, (str, bytes))
+        else []
+    )
+    rows = list(csv.reader(lines, delimiter=delim))
+    out_cols: list[Tensor] = []
+    for col_idx, def_item in enumerate(defaults_seq):
+        def_t = _wrap_tensor(as_operand(def_item))
+        def_flat = def_t.tolist()
+        def_scalar = def_flat[0] if isinstance(def_flat, list) and def_flat else def_flat
+        def_num = float(def_scalar) if isinstance(def_scalar, (int, float)) else 0.0
+        col_vals: list[float] = []
+        for row in rows:
+            cell = row[col_idx].strip() if col_idx < len(row) else ""
+            try:
+                col_vals.append(float(cell) if cell else def_num)
+            except ValueError:
+                col_vals.append(def_num)
+        out_cols.append(Tensor(col_vals, dtype=def_t.dtype))
+    return out_cols
 
 
 def decode_gif(
@@ -1133,7 +1378,7 @@ def deserialize_many_sparse(
 
 
 def encode_base64(
-    input: Tensor | TensorOrScalar = b"",
+    input: Tensor | OpValue = b"",
     pad: bool = False,
     name: str | None = None,
 ) -> Tensor:
@@ -1148,12 +1393,12 @@ def encode_base64(
         Tensor: Base64-encoded `Tensor`.
     """
     del name
-    unwrapped: TensorOrScalar = (
+    unwrapped: OpValue = (
         input._tensor
         if isinstance(input, Tensor) and input._tensor is not None
         else (input if isinstance(input, (int, float, bool, str, bytes, msc_core.Tensor)) else b"")
     )
-    return _wrap_tensor(as_operand(_encode_base64(as_tensor_obj(unwrapped), pad=pad)))
+    return _wrap_tensor(as_operand(_encode_base64(ensure_tensor(unwrapped), pad=pad)))
 
 
 def encode_proto(*args: TensorOperand, **kwargs: TensorOperand) -> None:

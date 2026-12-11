@@ -15,5 +15,5 @@ class RegularizersTest(TensorFlowTestCase):
         reg = keras.regularizers.L2(0.01)
         self.assertIsNotNone(reg)
         weights = tf.Tensor([2.0, 3.0])
-        penalty = tf.Tensor(reg(weights._tensor))
+        penalty = tf.Tensor(reg(weights))
         self.assertAllClose(penalty, 0.01 * (4.0 + 9.0))

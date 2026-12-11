@@ -25,8 +25,8 @@ import ml_switcheroo_compiler.core as msc_core
 import ml_switcheroo_compiler.core.dtype as msc_dtype
 import ml_switcheroo_compiler.ops as _ops
 from ml_switcheroo_compiler.core.config import config
-from ml_switcheroo_compiler.core.shape import TensorOrScalar
-from ml_switcheroo_compiler.core.tensor import as_tensor_obj
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import ensure_tensor
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
 
@@ -179,7 +179,7 @@ class _BoolScalar(int):
         return bool(self)
 
 
-class _TensorList(list[TensorOrScalar]):
+class _TensorList(list[OpValue]):
     """Nested list tensor wrapper supporting `.numpy()`, `.shape`, and `.dtype`."""
 
     @property
@@ -190,7 +190,7 @@ class _TensorList(list[TensorOrScalar]):
             tuple[int, ...]: Shape dimensions.
         """
         dims: list[int] = [len(self)]
-        cur: Sequence[TensorOrScalar] = self
+        cur: Sequence[OpValue] = self
         while cur and isinstance(cur[0], list):
             dims.append(len(cur[0]))
             cur = cur[0]
@@ -211,23 +211,23 @@ class _TensorList(list[TensorOrScalar]):
             return msc_dtype.DType.Float32
         return msc_dtype.DType.String
 
-    def numpy(self) -> list[TensorOrScalar]:
+    def numpy(self) -> list[OpValue]:
         """Return a plain Python list copy.
 
         Returns:
-            list[TensorOrScalar]: Plain list copy.
+            list[OpValue]: Plain list copy.
         """
         return list(self)
 
 
-def _wrap_eager_output(val: TensorOrScalar) -> Tensor | TensorOrScalar:
+def _wrap_eager_output(val: OpValue) -> Tensor | OpValue:
     """Wrap an eager Python scalar, list, or compiler tensor with `.numpy()` support.
 
     Args:
         val: Raw eager result value.
 
     Returns:
-        Tensor | TensorOrScalar: Wrapped tensor or `.numpy()`-capable scalar/list.
+        Tensor | OpValue: Wrapped tensor or `.numpy()`-capable scalar/list.
     """
     if isinstance(val, Tensor):
         return val
@@ -294,11 +294,11 @@ def _as_str_tensor(val: TensorOperand | _ShapedTypedProtocol) -> msc_core.Tensor
     """
     if isinstance(val, msc_core.Tensor):
         return val
-    return as_tensor_obj(str(val))
+    return ensure_tensor(str(val))
 
 
 def _to_python(
-    val: TensorOperand | TensorOrScalar | _ShapedTypedProtocol,
+    val: TensorOperand | OpValue | _ShapedTypedProtocol,
 ) -> NestedTensorData:
     """Convert a tensor or array-like operand into nested Python scalars/lists.
 
@@ -308,7 +308,7 @@ def _to_python(
     Returns:
         NestedTensorData: Python scalar or nested sequence.
     """
-    current: TensorOperand | TensorOrScalar | NestedTensorData | _ShapedTypedProtocol = val
+    current: TensorOperand | OpValue | NestedTensorData | _ShapedTypedProtocol = val
     if isinstance(current, (_StringScalar, _IntScalar, _FloatScalar, _BoolScalar)):
         return current.numpy()
     if isinstance(current, _TensorList):
@@ -325,9 +325,9 @@ def _to_python(
 
 
 def _map_nested(
-    func: Callable[[ScalarValue], TensorOrScalar],
+    func: Callable[[ScalarValue], OpValue],
     val: NestedTensorData,
-) -> TensorOrScalar:
+) -> OpValue:
     """Recursively apply `func` to leaf scalar elements of `val`.
 
     Args:
@@ -335,7 +335,7 @@ def _map_nested(
         val: Nested Python scalar or sequence.
 
     Returns:
-        TensorOrScalar: Transformed scalar or nested list.
+        OpValue: Transformed scalar or nested list.
     """
     if isinstance(val, (int, float, bool, complex, str, bytes)) or val is None:
         return func(val)
@@ -417,7 +417,7 @@ def join(
     inputs: Sequence[TensorOperand | _ShapedTypedProtocol],
     separator: str = "",
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Perform element-wise concatenation of a list of string tensors.
 
     Args:
@@ -426,14 +426,14 @@ def join(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Joined string or list of strings.
+        Tensor | OpValue: Joined string or list of strings.
     """
     del name
     if not inputs:
         return _wrap_eager_output("")
     if any(_is_tracing(x) for x in inputs):
         t_inputs = [_as_str_tensor(x) for x in inputs]
-        return _wrap_tensor(as_tensor_obj(_ops.text.string_join(t_inputs, separator=separator)))
+        return _wrap_tensor(ensure_tensor(_ops.text.string_join(t_inputs, separator=separator)))
     py_inputs = [_to_python(x) for x in inputs]
     is_list = any(isinstance(x, list) for x in py_inputs)
     if not is_list:
@@ -456,7 +456,7 @@ def split(
     sep: str | None = None,
     maxsplit: int = -1,
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Split elements of `input` based on `sep` into a list/tensor of substrings.
 
     Args:
@@ -466,7 +466,7 @@ def split(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Split substrings.
+        Tensor | OpValue: Split substrings.
     """
     del name
     if _is_tracing(input):
@@ -485,7 +485,7 @@ def length(
     input: TensorOperand | _ShapedTypedProtocol,
     unit: str = "BYTE",
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Compute the length of each string given in the input tensor.
 
     Args:
@@ -494,11 +494,11 @@ def length(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Integer length(s) of each string.
+        Tensor | OpValue: Integer length(s) of each string.
     """
     del name
     if _is_tracing(input):
-        return _wrap_tensor(as_tensor_obj(_ops.text.string_length(_as_str_tensor(input))))
+        return _wrap_tensor(ensure_tensor(_ops.text.string_length(_as_str_tensor(input))))
     val = _to_python(input)
     if unit.upper() == "UTF8_CHAR":
         return _wrap_eager_output(
@@ -523,7 +523,7 @@ def regex_replace(
     rewrite: str,
     replace_global: bool = True,
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Replace elements of `input` matching regex `pattern` with `rewrite`.
 
     Args:
@@ -534,12 +534,12 @@ def regex_replace(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: String(s) with regex matches replaced.
+        Tensor | OpValue: String(s) with regex matches replaced.
     """
     del name
     if _is_tracing(input):
         return _wrap_tensor(
-            as_tensor_obj(_ops.text.regex_replace(_as_str_tensor(input), pattern, rewrite))
+            ensure_tensor(_ops.text.regex_replace(_as_str_tensor(input), pattern, rewrite))
         )
     compiled = re.compile(pattern)
     count = 0 if replace_global else 1
@@ -553,7 +553,7 @@ def regex_full_match(
     input: TensorOperand | _ShapedTypedProtocol,
     pattern: str,
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Check if the input matches the regular expression `pattern`.
 
     Args:
@@ -562,12 +562,12 @@ def regex_full_match(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Boolean match result(s).
+        Tensor | OpValue: Boolean match result(s).
     """
     del name
     if _is_tracing(input):
         return _wrap_tensor(
-            as_tensor_obj(_ops.text.regex_full_match(_as_str_tensor(input), pattern))
+            ensure_tensor(_ops.text.regex_full_match(_as_str_tensor(input), pattern))
         )
     compiled = re.compile(pattern)
     val = _to_python(input)
@@ -594,7 +594,7 @@ def to_number(
     input: TensorOperand | _ShapedTypedProtocol,
     out_type: DTypeLike = None,
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Convert each string in the input Tensor to the specified numeric type.
 
     Args:
@@ -603,13 +603,13 @@ def to_number(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Parsed numeric value(s).
+        Tensor | OpValue: Parsed numeric value(s).
     """
     del name
     if _is_tracing(input):
         dt = out_type if isinstance(out_type, msc_dtype.DType) else msc_dtype.DType.Float32
         return _wrap_tensor(
-            as_tensor_obj(_ops.text.string_to_number(_as_str_tensor(input), dtype=dt))
+            ensure_tensor(_ops.text.string_to_number(_as_str_tensor(input), dtype=dt))
         )
     val = _to_python(input)
     if _is_int_dtype(out_type):
@@ -620,7 +620,7 @@ def to_number(
 def bytes_split(
     input: TensorOperand | _ShapedTypedProtocol,
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Split string elements of `input` into individual bytes/characters.
 
     Args:
@@ -628,7 +628,7 @@ def bytes_split(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Split byte/character list(s).
+        Tensor | OpValue: Split byte/character list(s).
     """
     del name
     if _is_tracing(input):
@@ -668,7 +668,7 @@ def lower(
     input: TensorOperand | _ShapedTypedProtocol,
     encoding: str = "utf-8",
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Convert all uppercase characters into their respective lowercase replacements.
 
     Args:
@@ -677,11 +677,11 @@ def lower(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Lowercase string(s).
+        Tensor | OpValue: Lowercase string(s).
     """
     del encoding, name
     if _is_tracing(input):
-        return _wrap_tensor(as_tensor_obj(_ops.text.string_lower(_as_str_tensor(input))))
+        return _wrap_tensor(ensure_tensor(_ops.text.string_lower(_as_str_tensor(input))))
     val = _to_python(input)
     return _wrap_eager_output(_map_nested(lambda x: str(x).lower(), val))
 
@@ -755,7 +755,7 @@ def reduce_join(
     keepdims: bool = False,
     separator: str = "",
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Join all strings in the given tensor along the given axis.
 
     Args:
@@ -766,12 +766,12 @@ def reduce_join(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Joined string result.
+        Tensor | OpValue: Joined string result.
     """
     del name
     if _is_tracing(inputs):
         return _wrap_tensor(
-            as_tensor_obj(
+            ensure_tensor(
                 _ops.text.string_join(
                     [_as_str_tensor(inputs)],
                     separator=separator,
@@ -803,7 +803,7 @@ def reduce_join(
 def strip(
     input: TensorOperand | _ShapedTypedProtocol,
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Strip leading and trailing whitespace from `input`.
 
     Args:
@@ -811,12 +811,12 @@ def strip(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Stripped string(s).
+        Tensor | OpValue: Stripped string(s).
     """
     del name
     if _is_tracing(input):
         return _wrap_tensor(
-            as_tensor_obj(_ops.text.regex_replace(_as_str_tensor(input), r"^\s+|\s+$", ""))
+            ensure_tensor(_ops.text.regex_replace(_as_str_tensor(input), r"^\s+|\s+$", ""))
         )
     val = _to_python(input)
     return _wrap_eager_output(_map_nested(lambda x: str(x).strip(), val))
@@ -828,7 +828,7 @@ def substr(
     len: int,
     unit: str = "BYTE",
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Return substrings from `input` starting at `pos` with length `len`.
 
     Args:
@@ -839,11 +839,11 @@ def substr(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Extracted substring(s).
+        Tensor | OpValue: Extracted substring(s).
     """
     del unit, name
     if _is_tracing(input):
-        return _wrap_tensor(as_tensor_obj(_ops.text.string_substr(_as_str_tensor(input), pos, len)))
+        return _wrap_tensor(ensure_tensor(_ops.text.string_substr(_as_str_tensor(input), pos, len)))
     val = _to_python(input)
 
     def _sub(x: ScalarValue) -> str:
@@ -882,7 +882,7 @@ def to_hash_bucket(
     input: TensorOperand | _ShapedTypedProtocol,
     num_buckets: int,
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Convert each string in the input Tensor to its hash mod by `num_buckets`.
 
     Args:
@@ -891,12 +891,12 @@ def to_hash_bucket(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Hash bucket index or indices in `[0, num_buckets)`.
+        Tensor | OpValue: Hash bucket index or indices in `[0, num_buckets)`.
     """
     del name
     if _is_tracing(input):
         return _wrap_tensor(
-            as_tensor_obj(_ops.text.string_to_hash(_as_str_tensor(input), num_buckets=num_buckets))
+            ensure_tensor(_ops.text.string_to_hash(_as_str_tensor(input), num_buckets=num_buckets))
         )
     val = _to_python(input)
     return _wrap_eager_output(
@@ -908,7 +908,7 @@ def to_hash_bucket_fast(
     input: TensorOperand | _ShapedTypedProtocol,
     num_buckets: int,
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Convert each string in the input Tensor to its fast hash mod by `num_buckets`.
 
     Args:
@@ -917,7 +917,7 @@ def to_hash_bucket_fast(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Hash bucket index or indices.
+        Tensor | OpValue: Hash bucket index or indices.
     """
     return to_hash_bucket(input, num_buckets, name)
 
@@ -927,7 +927,7 @@ def to_hash_bucket_strong(
     num_buckets: int,
     key: Sequence[int],
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Convert each string in the input Tensor to its keyed hash mod by `num_buckets`.
 
     Args:
@@ -937,7 +937,7 @@ def to_hash_bucket_strong(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Hash bucket index or indices.
+        Tensor | OpValue: Hash bucket index or indices.
 
     Raises:
         ValueError: If `key` does not contain 2 elements.
@@ -948,7 +948,7 @@ def to_hash_bucket_strong(
     k0, k1 = int(key[0]), int(key[1])
     if _is_tracing(input):
         return _wrap_tensor(
-            as_tensor_obj(_ops.text.string_to_hash(_as_str_tensor(input), num_buckets=num_buckets))
+            ensure_tensor(_ops.text.string_to_hash(_as_str_tensor(input), num_buckets=num_buckets))
         )
     val = _to_python(input)
     return _wrap_eager_output(
@@ -1262,7 +1262,7 @@ def unsorted_segment_join(
     py_segs = _to_python(segment_ids)
     buckets: list[list[str]] = [[] for _ in range(num_segments)]
     if isinstance(py_inputs, list) and isinstance(py_segs, list):
-        for item, seg in zip(py_inputs, py_segs):
+        for item, seg in zip(py_inputs, py_segs, strict=False):
             if isinstance(seg, int) and 0 <= seg < num_segments:
                 buckets[seg].append(str(item))
     return [separator.join(b) for b in buckets]
@@ -1272,7 +1272,7 @@ def upper(
     input: TensorOperand | _ShapedTypedProtocol,
     encoding: str = "utf-8",
     name: str | None = None,
-) -> Tensor | TensorOrScalar:
+) -> Tensor | OpValue:
     """Convert all lowercase characters into their respective uppercase replacements.
 
     Args:
@@ -1281,10 +1281,10 @@ def upper(
         name: Optional name for the operation.
 
     Returns:
-        Tensor | TensorOrScalar: Uppercase string(s).
+        Tensor | OpValue: Uppercase string(s).
     """
     del encoding, name
     if _is_tracing(input):
-        return _wrap_tensor(as_tensor_obj(_ops.text.string_upper(_as_str_tensor(input))))
+        return _wrap_tensor(ensure_tensor(_ops.text.string_upper(_as_str_tensor(input))))
     val = _to_python(input)
     return _wrap_eager_output(_map_nested(lambda x: str(x).upper(), val))

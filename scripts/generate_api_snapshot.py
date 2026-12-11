@@ -7,16 +7,18 @@ import json
 import os
 import types
 from collections.abc import Mapping
+from typing import TypeAlias
 
 from zero_tensorflow._typing import TensorOperand
 
-from typing_extensions import TypeAlias
+from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
+from ml_switcheroo_ir.typeclasses import Ok
 
 ApiTree: TypeAlias = "dict[str, str | dict[str, ApiTree]]"
 
 
 def safe_name(obj: types.ModuleType | type | TensorOperand) -> str:
-    """Return the `__name__` of `obj` if present, else an empty string.
+    """Return the module or type name of `obj` if present, else an empty string.
 
     Args:
         obj: Candidate module, class, or object.
@@ -24,8 +26,12 @@ def safe_name(obj: types.ModuleType | type | TensorOperand) -> str:
     Returns:
         str: Module or type name string.
     """
-    if isinstance(obj, (types.ModuleType, type)):
-        return obj.__name__
+    if isinstance(obj, types.ModuleType):
+        raw_mod = str(obj)
+        return raw_mod.split("'", 2)[1]
+    if isinstance(obj, type):
+        raw_tp = str(obj)
+        return raw_tp.rsplit("'", 2)[-2].rsplit(".", 1)[-1]
     return ""
 
 
@@ -69,7 +75,7 @@ def get_public_api(
 def build_api_from_ecosystem_snapshot(
     snapshot_file: str,
 ) -> dict[str, ApiTree]:
-    """Build a nested `tf_api.json` tree from an `ml-ecosystem-snapshots` v0.0.5 file.
+    """Build a nested `tf_api.json` tree from an `ml-ecosystem-snapshots` `v0.0.9` file.
 
     Args:
         snapshot_file: Path to `tensorflow_v*.json` from `ml-ecosystem-snapshots`.
@@ -104,6 +110,18 @@ def build_api_from_ecosystem_snapshot(
     return root
 
 
+def _resolve_default_ecosystem_snapshot() -> str:
+    """Resolve `tensorflow_v2.21.0.json` prioritizing the installed `ml-ecosystem-snapshots` `v0.0.9` wheel.
+
+    Returns:
+        str: Resolved filesystem path to `tensorflow_v2.21.0.json` (or cache fallback path).
+    """
+    pkg_res = resolve_snapshot_path("tensorflow_v2.21.0.json")
+    if isinstance(pkg_res, Ok):
+        return str(pkg_res.value)
+    return os.path.expanduser("~/.cache/ml_ecosystem_snapshots/tensorflow_v2.21.0.json")
+
+
 def generate_snapshot(
     output_path: str = "snapshots/tf_api.json",
     ecosystem_snapshot_path: str | None = None,
@@ -117,15 +135,11 @@ def generate_snapshot(
     Returns:
         dict[str, ApiTree]: Generated API dictionary.
     """
-    from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
-
-    default_cache = os.path.expanduser("~/.cache/ml_ecosystem_snapshots/tensorflow_v2.21.0.json")
-    resolved_default = (
-        default_cache
-        if os.path.exists(default_cache)
-        else resolve_snapshot_path("tensorflow_v2.21.0.json", must_exist=False)
+    target_eco = (
+        ecosystem_snapshot_path
+        if ecosystem_snapshot_path is not None
+        else _resolve_default_ecosystem_snapshot()
     )
-    target_eco = ecosystem_snapshot_path or resolved_default
     api = build_api_from_ecosystem_snapshot(target_eco) if os.path.exists(target_eco) else {}
 
     os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)

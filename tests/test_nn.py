@@ -133,13 +133,13 @@ def test_nn_conv_pool_norm_and_losses() -> None:
     x2d = tf.ones((1, 2, 2, 2), dtype=tf.float32)
     k2d = tf.ones((2, 2, 2, 2), dtype=tf.float32)
     assert isinstance(nn.conv2d_transpose(x2d, k2d, 1, "VALID"), Tensor)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError):
         nn.conv2d_transpose()
 
     x3d_c = tf.ones((1, 1, 2, 2, 2), dtype=tf.float32)
     k3d = tf.ones((1, 1, 1, 1, 1), dtype=tf.float32)
     assert isinstance(nn.conv3d_transpose(x3d_c, k3d, 1, "VALID"), Tensor)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError):
         nn.conv3d_transpose()
 
     x2d_hwc = tf.ones((1, 4, 4, 2), dtype=tf.float32)
@@ -196,7 +196,7 @@ def test_nn_conv_pool_norm_and_losses() -> None:
         scale_after_normalization=False,
     )
     debugging.assert_near(bn_unscaled, [1.0, 3.0])
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError):
         nn.batch_norm_with_global_normalization()
 
     lrn_out = nn.local_response_normalization(
@@ -207,7 +207,7 @@ def test_nn_conv_pool_norm_and_losses() -> None:
         Tensor([0.0, 1.0]), depth_radius=0, bias=1.0, alpha=1.0, beta=1.0
     )
     debugging.assert_near(lrn_r0, [0.0, 0.5])
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError):
         nn.local_response_normalization()
 
     y_true_ctc = Tensor([[1, 2]])
@@ -232,7 +232,7 @@ def test_nn_conv_pool_norm_and_losses() -> None:
     assert fmp_1x1.shape == (1, 1, 1, 1)
     fmp_short, _, _ = nn.fractional_max_pool(Tensor([1.0, 2.0]), pooling_ratio=[1.0])
     assert fmp_short.shape == (2,)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError):
         nn.fractional_max_pool()
 
     weights = Tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, -1.0]])
@@ -252,9 +252,9 @@ def test_nn_conv_pool_norm_and_losses() -> None:
         weights, biases, labels_1d, inputs, num_sampled=2, num_classes=3
     )
     assert ssl_1d.shape == (2,)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError):
         nn.nce_loss()
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError):
         nn.sampled_softmax_loss()
 
 
@@ -814,7 +814,7 @@ def test_linalg_extended_ops() -> None:
     )
     assert fap_out.shape == (1, 2, 2, 1)
     assert nn.fractional_avg_pool(Tensor([1.0]))[0].shape == (1,)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError):
         nn.fractional_avg_pool(None)
     iso_y, iso_seg = nn.isotonic_regression(Tensor([1.0, 3.0, 2.0]), decreasing=True)
     debugging.assert_near(iso_y, [2.0, 2.0, 2.0])

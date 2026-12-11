@@ -389,7 +389,7 @@ class RaggedTensor:
             list(nested_nrows) if nested_nrows is not None else [None] * len(nested_value_rowids)
         )
         nested_lengths: list[list[int]] = []
-        for rowids, nr in zip(nested_value_rowids, nrows_seq):
+        for rowids, nr in zip(nested_value_rowids, nrows_seq, strict=False):
             total_r = nr if nr is not None else (max(rowids) + 1 if rowids else 0)
             cnts = [0] * total_r
             for rid in rowids:
@@ -579,13 +579,13 @@ def boolean_mask(
         and not isinstance(m_list[0], (str, bytes))
     ):
         nested_out = [
-            [dv for dv, mv in zip(d_row, m_row) if mv]
-            for d_row, m_row in zip(d_list, m_list)
+            [dv for dv, mv in zip(d_row, m_row, strict=False) if mv]
+            for d_row, m_row in zip(d_list, m_list, strict=False)
             if isinstance(d_row, Sequence) and isinstance(m_row, Sequence)
         ]
         return RaggedTensor(nested_out)
 
-    filtered = [d for d, m in zip(d_list, m_list) if m]
+    filtered = [d for d, m in zip(d_list, m_list, strict=False) if m]
     return RaggedTensor(filtered)
 
 
@@ -710,7 +710,7 @@ def stack_dynamic_partitions(
     _flatten(partitions.tolist() if isinstance(partitions, Tensor) else partitions, p_seq)
     n_parts = max(1, int(num_partitions))
     buckets: list[list[TensorOperand]] = [[] for _ in builtins.range(n_parts)]
-    for val, part_idx in zip(d_seq, p_seq):
+    for val, part_idx in zip(d_seq, p_seq, strict=False):
         idx = int(part_idx) if isinstance(part_idx, (int, float)) else 0
         buckets[idx % n_parts].append(val)
     return RaggedTensor(buckets)

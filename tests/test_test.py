@@ -32,7 +32,11 @@ def test_test() -> None:
         """Helper implementing `NumpyConvertibleProtocol`."""
 
         def numpy(self) -> float:
-            """Return float."""
+            """Return float.
+
+            Returns:
+                float: Scalar `4.0`.
+            """
             return 4.0
 
     class _ListObj:
@@ -40,20 +44,36 @@ def test_test() -> None:
 
         @property
         def shape(self) -> tuple[int, ...]:
-            """Return shape."""
+            """Return shape.
+
+            Returns:
+                tuple[int, ...]: `(2,)`.
+            """
             return (2,)
 
         @property
         def size(self) -> int:
-            """Return element count."""
+            """Return element count.
+
+            Returns:
+                int: Element count `2`.
+            """
             return 2
 
         def tolist(self) -> list[float]:
-            """Return list."""
+            """Return list.
+
+            Returns:
+                list[float]: `[1.0, 2.0]`.
+            """
             return [1.0, 2.0]
 
         def item(self) -> float:
-            """Return first element."""
+            """Return first element.
+
+            Returns:
+                float: Scalar `1.0`.
+            """
             return 1.0
 
     assert tc.evaluate(_NumpyObj()) == 4.0

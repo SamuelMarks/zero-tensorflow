@@ -16,6 +16,10 @@ from zero_tensorflow._typing import (
     TrackableLike,
     as_operand,
 )
+from zero_tensorflow.core_tensor import _to_tensor, _wrap_tensor
+
+from zero_keras.core_layers import Layer as _KerasLayer
+from zero_keras.optimizers import Optimizer as _KerasOptimizer
 
 __all__ = [
     "BytesList",
@@ -172,9 +176,9 @@ class _CheckpointState:
 
 
 def _extract_trackable_state(
-    tracked: dict[str, TrackableLike | TensorOperand],
+    tracked: Mapping[str, TrackableLike | _KerasLayer | _KerasOptimizer | TensorOperand],
 ) -> dict[str, TensorOperand]:
-    """Extract a flat dictionary of variable values from tracked objects.
+    """Extract a flat dictionary of variable values from tracked objects and `zero_keras` layers.
 
     Args:
         tracked: Dictionary mapping attribute names to tracked objects.
@@ -184,7 +188,17 @@ def _extract_trackable_state(
     """
     state_dict: dict[str, TensorOperand] = {}
     for k, v in tracked.items():
-        if isinstance(v, TrackableContainerProtocol):
+        if isinstance(v, _KerasLayer):
+            for i, w_arr in enumerate(v.get_weights()):
+                state_dict[f"{k}/{i}"] = _to_tensor(
+                    as_operand(_wrap_tensor(as_operand(w_arr)).tolist())
+                )
+        elif isinstance(v, _KerasOptimizer):
+            for i, kvar in enumerate(v.variables):
+                state_dict[f"{k}/{i}"] = _to_tensor(
+                    as_operand(_wrap_tensor(as_operand(kvar.numpy())).tolist())
+                )
+        elif isinstance(v, TrackableContainerProtocol):
             for i, var in enumerate(v.variables):
                 if isinstance(var, NumpyConvertibleProtocol):
                     state_dict[f"{k}/{i}"] = as_operand(var.numpy())
@@ -196,13 +210,18 @@ def _extract_trackable_state(
 class Checkpoint:
     """Groups trackable objects, saving and restoring their state."""
 
-    def __init__(self, **kwargs: TrackableLike | TensorOperand) -> None:
+    def __init__(
+        self,
+        **kwargs: TrackableLike | _KerasLayer | _KerasOptimizer | TensorOperand,
+    ) -> None:
         """Initialize a `Checkpoint` tracking the given keyword objects.
 
         Args:
             **kwargs: Trackable objects to include in the checkpoint.
         """
-        self._kwargs: dict[str, TrackableLike | TensorOperand] = dict(kwargs)
+        self._kwargs: dict[str, TrackableLike | _KerasLayer | _KerasOptimizer | TensorOperand] = (
+            dict(kwargs)
+        )
 
     def save(self, file_prefix: str, **kwargs: TensorOperand) -> str:
         """Save a training checkpoint to `file_prefix`.
@@ -250,7 +269,21 @@ class Checkpoint:
             return None
 
         for k, v in self._kwargs.items():
-            if isinstance(v, TrackableContainerProtocol):
+            if isinstance(v, _KerasLayer):
+                cur_weights = v.get_weights()
+                new_weights = [
+                    _to_tensor(as_operand(_wrap_tensor(state_dict[f"{k}/{i}"]).tolist()))
+                    if f"{k}/{i}" in state_dict
+                    else cur_w
+                    for i, cur_w in enumerate(cur_weights)
+                ]
+                v.set_weights(new_weights)
+            elif isinstance(v, _KerasOptimizer):
+                for i, kvar in enumerate(v.variables):
+                    key = f"{k}/{i}"
+                    if key in state_dict:
+                        kvar.assign(_to_tensor(as_operand(_wrap_tensor(state_dict[key]).tolist())))
+            elif isinstance(v, TrackableContainerProtocol):
                 for i, var in enumerate(v.variables):
                     key = f"{k}/{i}"
                     if key in state_dict:
@@ -294,7 +327,7 @@ class CheckpointManager:
         self._checkpoint_name = checkpoint_name
         self._step: int = 0
         self._checkpoints: list[str] = []
-        self._kwargs: dict[str, TrackableLike | TensorOperand] = (
+        self._kwargs: dict[str, TrackableLike | _KerasLayer | _KerasOptimizer | TensorOperand] = (
             dict(checkpoint._kwargs) if isinstance(checkpoint, Checkpoint) else {}
         )
 

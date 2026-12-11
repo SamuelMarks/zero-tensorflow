@@ -318,7 +318,7 @@ def test_tf_function_signatures_and_caching() -> None:
     assert "k" in cf_kw.structured_input_signature[1]
     assert "m" in cf_kw.structured_input_signature[1]
 
-    @function(reduce_retracing=True)  # type: ignore[arg-type]
+    @function(reduce_retracing=True)
     def pair_fn(a: Tensor) -> tuple[Tensor, Tensor]:
         """Return `(a, a * 2.0)` tuple.
 

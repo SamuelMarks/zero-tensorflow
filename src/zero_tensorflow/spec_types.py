@@ -174,7 +174,9 @@ class TensorShape(builtins.tuple[Optional[int], ...]):
             return True
         if len(self) != len(other_shape):
             return False
-        return all(d1 is None or d2 is None or d1 == d2 for d1, d2 in zip(self, other_shape))
+        return all(
+            d1 is None or d2 is None or d1 == d2 for d1, d2 in zip(self, other_shape, strict=False)
+        )
 
     def merge_with(
         self,
@@ -198,7 +200,9 @@ class TensorShape(builtins.tuple[Optional[int], ...]):
             return other_shape
         if other_shape._unknown_rank:
             return self
-        return TensorShape([d1 if d1 is not None else d2 for d1, d2 in zip(self, other_shape)])
+        return TensorShape(
+            [d1 if d1 is not None else d2 for d1, d2 in zip(self, other_shape, strict=False)]
+        )
 
     def concatenate(
         self,
@@ -828,7 +832,8 @@ class TensorArray:
         """
         del name
         slices = _k_ops.unstack(_to_tensor(value, dtype=self.dtype), axis=0)
-        self._buffer = [_wrap_tensor(s) for s in slices]
+        slice_seq = slices if isinstance(slices, Sequence) else [slices]
+        self._buffer = [_wrap_tensor(s) for s in slice_seq]
         self._size = len(self._buffer)
         return self
 
@@ -906,7 +911,8 @@ class TensorArray:
             else []
         )
         slices = _k_ops.unstack(_to_tensor(value, dtype=self.dtype), axis=0)
-        for idx, sl in zip(idx_list, slices):
+        slice_seq = slices if isinstance(slices, Sequence) else [slices]
+        for idx, sl in zip(idx_list, slice_seq, strict=False):
             self.write(idx, _wrap_tensor(sl))
         return self
 
@@ -1489,32 +1495,57 @@ class RegisterGradient:
         return f
 
 
-class Module(_ModuleTrackerProtocol):
+_MODULE_CALL_DEPTH: int = 0
+
+
+def _module_default_name(obj: Module) -> str:
+    """Derive the lowercase class name of `obj` without accessing `.__name__`.
+
+    Args:
+        obj: `Module` instance to inspect.
+
+    Returns:
+        str: Lowercase unqualified class name.
+    """
+    raw = str(type(obj))
+    return raw.rsplit("'", 2)[-2].rsplit(".", 1)[-1].lower()
+
+
+class _ModuleMeta(type):
+    """Metaclass wrapping ``Module`` subclass ``__call__`` within ``_ACTIVE_MODULE_STACK``."""
+
+    def __call__(
+        cls,
+        *args: TensorOperand,
+        **kwargs: TensorOperand,
+    ) -> Module:
+        """Instantiate a ``Module`` subclass and track parent/child relationships.
+
+        Args:
+            *args: Positional arguments forwarded to ``__new__`` and ``__init__``.
+            **kwargs: Keyword arguments forwarded to ``__new__`` and ``__init__``.
+
+        Returns:
+            Module: Instantiated ``Module`` object.
+        """
+        global _MODULE_CALL_DEPTH
+        prev_len = len(_ACTIVE_MODULE_STACK)
+        _MODULE_CALL_DEPTH += 1
+        try:
+            res = super().__call__(*args, **kwargs)
+        finally:
+            _MODULE_CALL_DEPTH -= 1
+            while len(_ACTIVE_MODULE_STACK) > prev_len:
+                _ACTIVE_MODULE_STACK.pop()
+        assert isinstance(res, Module)
+        return res
+
+
+class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
     """Base neural network module class for tracking variables and submodules."""
 
     _direct_variables: list[Variable]
     _direct_submodules: list[Module]
-
-    def __init_subclass__(cls) -> None:
-        """Wrap subclass `__init__` so `_ACTIVE_MODULE_STACK` is popped on return."""
-        super().__init_subclass__()
-        orig_init = cls.__init__
-
-        def _wrapped_init(
-            self: Module,
-            *args: TensorOperand,
-            **kwargs: TensorOperand,
-        ) -> None:
-            """Execute subclass `__init__` within an active module tracking scope."""
-            if _ACTIVE_MODULE_STACK and isinstance(_ACTIVE_MODULE_STACK[-1], Module):
-                _ACTIVE_MODULE_STACK[-1]._direct_submodules.append(self)
-            _ACTIVE_MODULE_STACK.append(self)
-            try:
-                orig_init(self, *args, **kwargs)
-            finally:
-                _ACTIVE_MODULE_STACK.pop()
-
-        cls.__init__ = _wrapped_init  # type: ignore[method-assign]
 
     def __new__(
         cls,
@@ -1534,6 +1565,10 @@ class Module(_ModuleTrackerProtocol):
         instance = super().__new__(cls)
         instance._direct_variables = []
         instance._direct_submodules = []
+        if len(_ACTIVE_MODULE_STACK) < _MODULE_CALL_DEPTH:
+            if _ACTIVE_MODULE_STACK and isinstance(_ACTIVE_MODULE_STACK[-1], Module):
+                _ACTIVE_MODULE_STACK[-1]._direct_submodules.append(instance)
+            _ACTIVE_MODULE_STACK.append(instance)
         return instance
 
     def __init__(
@@ -1550,7 +1585,7 @@ class Module(_ModuleTrackerProtocol):
             **kwargs: Optional subclass keyword arguments.
         """
         del args, kwargs
-        self.name = name if isinstance(name, str) and name else type(self).__name__.lower()
+        self.name = name if isinstance(name, str) and name else _module_default_name(self)
 
     def _register_variable(self, var: Variable) -> None:
         """Register a newly created `Variable` on this `Module`.

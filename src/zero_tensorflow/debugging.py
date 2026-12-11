@@ -12,11 +12,18 @@ from zero_tensorflow._typing import (
     NumpyConvertibleProtocol,
     TensorOperand,
 )
-from zero_tensorflow.core_tensor import Tensor, Variable, _TensorRef, _wrap_tensor, to_dtype
+from zero_tensorflow.core_tensor import (
+    Tensor,
+    Variable,
+    _int_shape,
+    _TensorRef,
+    _wrap_tensor,
+    to_dtype,
+)
 
 import ml_switcheroo_compiler.core as msc_core
 import ml_switcheroo_compiler.core.dtype as msc_dtype
-from ml_switcheroo_compiler.core.shape import TensorOrScalar
+from ml_switcheroo_compiler.core.shape import OpValue
 
 __all__ = [
     "assert_equal",
@@ -71,7 +78,7 @@ class experimental:
         return None
 
 
-def _flatten_floats(val: Tensor | TensorOperand | TensorOrScalar) -> list[float]:
+def _flatten_floats(val: Tensor | TensorOperand | OpValue) -> list[float]:
     """Flatten a tensor or nested sequence into a 1D list of floats.
 
     Args:
@@ -94,7 +101,7 @@ def _flatten_floats(val: Tensor | TensorOperand | TensorOrScalar) -> list[float]
     return []
 
 
-def _infer_shape(val: Tensor | TensorOperand | TensorOrScalar) -> tuple[int, ...]:
+def _infer_shape(val: Tensor | TensorOperand | OpValue) -> tuple[int, ...]:
     """Infer the shape tuple of `val`.
 
     Args:
@@ -103,12 +110,14 @@ def _infer_shape(val: Tensor | TensorOperand | TensorOrScalar) -> tuple[int, ...
     Returns:
         tuple[int, ...]: Inferred shape tuple.
     """
-    if isinstance(val, (Tensor, Variable, msc_core.Tensor, ArrayLikeProtocol)):
+    if isinstance(val, (Tensor, Variable, ArrayLikeProtocol)):
         return tuple(val.shape)
+    if isinstance(val, msc_core.Tensor):
+        return _int_shape(val)
     if isinstance(val, NumpyConvertibleProtocol):
         return _infer_shape(val.numpy())
     dims: list[int] = []
-    cur: NestedTensorData | TensorOperand | TensorOrScalar = val
+    cur: NestedTensorData | TensorOperand | OpValue = val
     while isinstance(cur, (list, tuple)):
         dims.append(len(cur))
         if not cur:
@@ -141,7 +150,7 @@ def assert_equal(
         return None
     fx = _flatten_floats(x)
     fy = _flatten_floats(y)
-    if len(fx) != len(fy) or any(a != b for a, b in zip(fx, fy)):
+    if len(fx) != len(fy) or any(a != b for a, b in zip(fx, fy, strict=False)):
         raise ValueError(message or f"assert_equal failed: {fx} != {fy}")
 
 
@@ -173,7 +182,9 @@ def assert_near(
         return None
     fx = _flatten_floats(x)
     fy = _flatten_floats(y)
-    if len(fx) != len(fy) or any(abs(a - b) > atol + rtol * abs(b) for a, b in zip(fx, fy)):
+    if len(fx) != len(fy) or any(
+        abs(a - b) > atol + rtol * abs(b) for a, b in zip(fx, fy, strict=False)
+    ):
         raise ValueError(message or f"assert_near failed: {fx} not close to {fy}")
 
 
@@ -201,7 +212,7 @@ def assert_less(
         return None
     fx = _flatten_floats(x)
     fy = _flatten_floats(y)
-    if len(fx) != len(fy) or any(a >= b for a, b in zip(fx, fy)):
+    if len(fx) != len(fy) or any(a >= b for a, b in zip(fx, fy, strict=False)):
         raise ValueError(message or f"assert_less failed: {fx} not < {fy}")
 
 
@@ -229,7 +240,7 @@ def assert_greater(
         return None
     fx = _flatten_floats(x)
     fy = _flatten_floats(y)
-    if len(fx) != len(fy) or any(a <= b for a, b in zip(fx, fy)):
+    if len(fx) != len(fy) or any(a <= b for a, b in zip(fx, fy, strict=False)):
         raise ValueError(message or f"assert_greater failed: {fx} not > {fy}")
 
 
@@ -357,7 +368,7 @@ def assert_shapes(
             raise ValueError(
                 message or f"Rank mismatch: expected {len(spec)} dims, got {len(actual)}."
             )
-        for act_dim, exp_dim in zip(actual, spec):
+        for act_dim, exp_dim in zip(actual, spec, strict=False):
             if exp_dim is not None and exp_dim != ".":
                 if isinstance(exp_dim, int):
                     if act_dim != exp_dim:

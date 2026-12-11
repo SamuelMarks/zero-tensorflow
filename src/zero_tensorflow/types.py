@@ -89,17 +89,19 @@ class experimental:
     class SupportsTracingProtocol(TraceType):
         """Protocol for custom types supporting `tf.function` tracing."""
 
-        def __tf_tracing_type__(self, context: TensorOperand = None) -> _BaseTraceType:
+        def tracing_type(self, context: _BaseTraceType | None = None) -> _BaseTraceType:
             """Return the `TraceType` for this object inside a tracing context.
 
             Args:
-                context: Tracing context.
+                context: Optional tracing context.
 
             Returns:
                 _BaseTraceType: Trace type instance.
             """
             del context
             return experimental.TraceType(*self.args, **self.kwargs)
+
+        __tf_tracing_type__ = tracing_type
 
     class Callable(TraceType):
         """Base type for TensorFlow callables."""

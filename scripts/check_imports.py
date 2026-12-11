@@ -10,17 +10,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 ALLOWED_3RD_PARTY: set[str] = {
-    "cdd",
-    "cdd_python",
-    "ml_ecosystem_snapshots",
     "ml_switcheroo_compiler",
     "ml_switcheroo_ir",
-    "pydantic",
-    "typing_extensions",
     "zero_keras",
 }
 
 ALLOWED_TEST_MODULES: set[str] = {
+    "ml_ecosystem_snapshots",
+    "pydantic",
     "pytest",
     "scripts",
     "tests",

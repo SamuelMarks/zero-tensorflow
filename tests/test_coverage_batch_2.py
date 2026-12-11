@@ -252,27 +252,47 @@ def test_strings_stubs() -> None:
 
         @property
         def shape(self) -> tuple[int, ...]:
-            """Return 0-D shape."""
+            """Return 0-D shape.
+
+            Returns:
+                tuple[int, ...]: Empty shape tuple.
+            """
             return ()
 
         @property
         def size(self) -> int:
-            """Return element count."""
+            """Return element count.
+
+            Returns:
+                int: Element count `1`.
+            """
             return 1
 
         def tolist(self) -> str:
-            """Return scalar string."""
+            """Return scalar string.
+
+            Returns:
+                str: String `"a"`.
+            """
             return "a"
 
         def item(self) -> str:
-            """Return scalar string."""
+            """Return scalar string.
+
+            Returns:
+                str: String `"a"`.
+            """
             return "a"
 
     class MockTensor:
         """Test helper implementing `NumpyConvertibleProtocol`."""
 
         def numpy(self) -> TensorOperand:
-            """Return a 0-D string `ArrayLikeProtocol`."""
+            """Return a 0-D string `ArrayLikeProtocol`.
+
+            Returns:
+                TensorOperand: `_FakeArrayStr` instance.
+            """
             return _FakeArrayStr()
 
     assert tf.strings.length(MockTensor()) == 1

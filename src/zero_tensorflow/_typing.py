@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Protocol, TypeVar, runtime_checkable
+from typing import Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 import ml_switcheroo_compiler.core as msc_core
 import ml_switcheroo_compiler.core.dtype as msc_dtype
-from ml_switcheroo_compiler.core.shape import TensorOrScalar
-from ml_switcheroo_compiler.interpreter.evaluator import EvalValue
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.interpreter.evaluator import InterpreterValue
 from ml_switcheroo_compiler.tracing.tracer import ProxyTensor
 from ml_switcheroo_ir import LogicalNode
-from typing_extensions import TypeAlias
+from ml_switcheroo_ir.typeclasses import CodecError, Err, Ok, Result
+from zero_keras.tensors import KerasTensor
+from zero_keras.tensors import Variable as KerasVariable
+from zero_keras.types import SupportsShapeAndDType as KerasShapeAndDTypeProtocol
 
 _SeqItemT = TypeVar("_SeqItemT")
 NestedSequence: TypeAlias = "_SeqItemT | Sequence[NestedSequence[_SeqItemT]]"
@@ -28,6 +31,12 @@ DTypeLike: TypeAlias = (
     "| type[str] | type[bytes] | None"
 )
 AxisLike: TypeAlias = "int | Sequence[int] | None"
+PaddingSpec: TypeAlias = "Literal['VALID', 'SAME', 'EXPLICIT'] | Sequence[Sequence[int]] | str"
+DataFormatSpec: TypeAlias = (
+    "Literal['NHWC', 'NCHW', 'NWC', 'NCW', 'NDHWC', 'NCDHW', 'channels_last', 'channels_first'] "
+    "| str | None"
+)
+SeedLike: TypeAlias = "int | Sequence[int] | msc_core.Tensor | None"
 KernelAttrValue: TypeAlias = (
     "ScalarTensorValue | Sequence[ScalarTensorValue] | DTypeLike | ShapeLike | None"
 )
@@ -72,11 +81,11 @@ class ArrayLikeProtocol(Protocol):
 class NumpyConvertibleProtocol(Protocol):
     """Structural protocol for objects exposing a `.numpy()` conversion method."""
 
-    def numpy(self) -> TensorOrScalar | ArrayLikeProtocol | NestedTensorData | TensorOperand:
+    def numpy(self) -> OpValue | ArrayLikeProtocol | NestedTensorData | TensorOperand:
         """Convert tensor value to a NumPy-like array or Python scalar/sequence.
 
         Returns:
-            TensorOrScalar | ArrayLikeProtocol | NestedTensorData | TensorOperand: Materialized value.
+            OpValue | ArrayLikeProtocol | NestedTensorData | TensorOperand: Materialized value.
         """
 
 
@@ -340,14 +349,15 @@ EagerTensorOperand: TypeAlias = (
 SymbolicTensorOperand: TypeAlias = "ProxyTensor | LogicalNode"
 
 TensorLike: TypeAlias = (
-    "msc_core.Tensor | ProxyTensor | ArrayLikeProtocol | NumpyConvertibleProtocol "
-    "| ValuesHolderProtocol | AssignableProtocol | ScalarNumeric | Sequence[TensorLike]"
+    "msc_core.Tensor | ProxyTensor | KerasShapeAndDTypeProtocol "
+    "| ArrayLikeProtocol | NumpyConvertibleProtocol | ValuesHolderProtocol "
+    "| AssignableProtocol | ScalarNumeric | Sequence[TensorLike]"
 )
 
 TensorCompatible: TypeAlias = (
-    "msc_core.Tensor | ProxyTensor | msc_dtype.DType | ArrayLikeProtocol "
-    "| NumpyConvertibleProtocol | ValuesHolderProtocol | AssignableProtocol "
-    "| ScalarTensorValue | Sequence[TensorCompatible]"
+    "msc_core.Tensor | ProxyTensor | KerasShapeAndDTypeProtocol "
+    "| msc_dtype.DType | ArrayLikeProtocol | NumpyConvertibleProtocol "
+    "| ValuesHolderProtocol | AssignableProtocol | ScalarTensorValue | Sequence[TensorCompatible]"
 )
 
 NestedTensorStructure: TypeAlias = (
@@ -356,8 +366,8 @@ NestedTensorStructure: TypeAlias = (
 )
 
 StringTensorLike: TypeAlias = (
-    "msc_core.Tensor | ProxyTensor | ArrayLikeProtocol | NumpyConvertibleProtocol "
-    "| str | bytes | Sequence[StringTensorLike]"
+    "msc_core.Tensor | ProxyTensor | KerasShapeAndDTypeProtocol "
+    "| ArrayLikeProtocol | NumpyConvertibleProtocol | str | bytes | Sequence[StringTensorLike]"
 )
 
 TrackableLike: TypeAlias = (
@@ -365,17 +375,34 @@ TrackableLike: TypeAlias = (
 )
 
 TensorOperand: TypeAlias = (
-    "msc_core.Tensor | ProxyTensor | ArrayLikeProtocol | NumpyConvertibleProtocol "
-    "| ValuesHolderProtocol | AssignableProtocol | TensorSpecProtocol "
-    "| RaggedTensorProtocol | SparseTensorProtocol | ScalarValue "
-    "| Sequence[TensorOperand] | Mapping[str, TensorOperand] | Iterable[TensorOperand]"
+    "msc_core.Tensor | ProxyTensor | KerasShapeAndDTypeProtocol "
+    "| ArrayLikeProtocol | NumpyConvertibleProtocol | ValuesHolderProtocol "
+    "| AssignableProtocol | TensorSpecProtocol | RaggedTensorProtocol "
+    "| SparseTensorProtocol | ScalarValue | Sequence[TensorOperand] "
+    "| Mapping[str, TensorOperand] | Iterable[TensorOperand]"
 )
 
 TwoTensorTuple: TypeAlias = "tuple[msc_core.Tensor, msc_core.Tensor]"
 
 
+_NameArgT = TypeVar("_NameArgT")
+
+
+def runtime_type_name(val: _NameArgT) -> str:
+    """Return the unqualified runtime class name of `val` without accessing `.__name__`.
+
+    Args:
+        val: Candidate runtime value.
+
+    Returns:
+        str: Unqualified runtime type name string.
+    """
+    raw = str(type(val))
+    return raw.rsplit("'", 2)[-2].rsplit(".", 1)[-1]
+
+
 def ensure_tensor_compatible(
-    val: TensorOrScalar | EvalValue | TensorOperand,
+    val: OpValue | InterpreterValue | TensorOperand,
 ) -> TensorCompatible:
     """Narrow a candidate value to `TensorCompatible`.
 
@@ -393,6 +420,9 @@ def ensure_tensor_compatible(
         (
             msc_core.Tensor,
             ProxyTensor,
+            KerasTensor,
+            KerasVariable,
+            KerasShapeAndDTypeProtocol,
             msc_dtype.DType,
             ArrayLikeProtocol,
             NumpyConvertibleProtocol,
@@ -409,7 +439,28 @@ def ensure_tensor_compatible(
         return val
     if isinstance(val, Sequence):
         return [ensure_tensor_compatible(item) for item in val]
-    raise TypeError(f"Value of type {type(val).__name__} is not TensorCompatible")
+    raise TypeError(f"Value of type {runtime_type_name(val)} is not TensorCompatible")
+
+
+def parse_scalar_result(val: ScalarValue | TensorOperand) -> Result[CodecError, ScalarTensorValue]:
+    """Parse a candidate scalar value into a total `Result[CodecError, ScalarTensorValue]`.
+
+    Args:
+        val: Candidate scalar value.
+
+    Returns:
+        Result[CodecError, ScalarTensorValue]: `Ok(ScalarTensorValue)` or `Err(CodecError)`.
+    """
+    if isinstance(val, (int, float, bool, complex, str, bytes)):
+        return Ok(val)
+    return Err(
+        CodecError(
+            path=("scalar",),
+            expected="int | float | bool | complex | str | bytes",
+            actual_description=runtime_type_name(val),
+            message=f"Expected scalar value, got {runtime_type_name(val)}",
+        )
+    )
 
 
 def ensure_scalar(val: ScalarValue | TensorOperand) -> ScalarTensorValue:
@@ -424,9 +475,154 @@ def ensure_scalar(val: ScalarValue | TensorOperand) -> ScalarTensorValue:
     Raises:
         TypeError: If `val` is not a primitive scalar value.
     """
-    if isinstance(val, (int, float, bool, complex, str, bytes)):
-        return val
-    raise TypeError(f"Expected scalar value, got {type(val).__name__}")
+    parsed = parse_scalar_result(val)
+    if isinstance(parsed, Err):
+        raise TypeError(parsed.error.message)
+    return parsed.value
+
+
+def parse_shape_result(shape: ShapeLike | TensorOperand) -> Result[CodecError, ShapeTuple]:
+    """Parse a `ShapeLike` value into a total `Result[CodecError, ShapeTuple]`.
+
+    Args:
+        shape: Shape integer, sequence of optional dimension sizes, or `None`.
+
+    Returns:
+        Result[CodecError, ShapeTuple]: `Ok(ShapeTuple)` or `Err(CodecError)` on invalid dimensions.
+    """
+    if shape is None:
+        return Ok(())
+    if isinstance(shape, int) and not isinstance(shape, bool):
+        if shape < 0:
+            return Err(
+                CodecError(
+                    path=("shape",),
+                    expected="non-negative int",
+                    actual_description=str(shape),
+                    message=f"Negative dimension size {shape} is invalid.",
+                )
+            )
+        return Ok((shape,))
+    if isinstance(shape, Sequence) and not isinstance(shape, (str, bytes)):
+        dims: list[int | None] = []
+        for idx, dim in enumerate(shape):
+            if dim is None:
+                dims.append(None)
+            elif isinstance(dim, int) and not isinstance(dim, bool):
+                if dim < 0:
+                    return Err(
+                        CodecError(
+                            path=("shape", str(idx)),
+                            expected="non-negative int | None",
+                            actual_description=str(dim),
+                            message=f"Negative dimension size {dim} at axis {idx}.",
+                        )
+                    )
+                dims.append(int(dim))
+            else:
+                return Err(
+                    CodecError(
+                        path=("shape", str(idx)),
+                        expected="int | None",
+                        actual_description=runtime_type_name(dim),
+                        message=f"Invalid dimension element at axis {idx}.",
+                    )
+                )
+        return Ok(tuple(dims))
+    return Err(
+        CodecError(
+            path=("shape",),
+            expected="ShapeLike",
+            actual_description=runtime_type_name(shape),
+            message=f"Cannot parse shape from {runtime_type_name(shape)}.",
+        )
+    )
+
+
+def parse_int_shape_result(shape: ShapeLike | TensorOperand) -> Result[CodecError, IntTuple]:
+    """Parse a static fully-defined integer shape into `Result[CodecError, IntTuple]`.
+
+    Args:
+        shape: Shape integer or sequence of concrete non-`None` integer dimensions.
+
+    Returns:
+        Result[CodecError, IntTuple]: `Ok(IntTuple)` or `Err(CodecError)` if dynamic/invalid.
+    """
+    parsed = parse_shape_result(shape)
+    if isinstance(parsed, Err):
+        return parsed
+    concrete: list[int] = []
+    for idx, dim in enumerate(parsed.value):
+        if dim is None:
+            return Err(
+                CodecError(
+                    path=("shape", str(idx)),
+                    expected="concrete int",
+                    actual_description="None",
+                    message=f"Dynamic None dimension at axis {idx} is not allowed.",
+                )
+            )
+        concrete.append(dim)
+    return Ok(tuple(concrete))
+
+
+def parse_axes_result(
+    axis: AxisLike | TensorOperand,
+    rank: int | None = None,
+) -> Result[CodecError, IntTuple | None]:
+    """Parse and optionally rank-normalize an `AxisLike` specification.
+
+    Args:
+        axis: Optional integer axis or sequence of integer axes.
+        rank: Optional tensor rank used to normalize negative axes and check bounds.
+
+    Returns:
+        Result[CodecError, IntTuple | None]: `Ok(tuple[int, ...] | None)` or `Err(CodecError)`.
+    """
+    if axis is None:
+        return Ok(None)
+    raw_axes: list[int] = []
+    if isinstance(axis, int) and not isinstance(axis, bool):
+        raw_axes.append(axis)
+    elif isinstance(axis, Sequence) and not isinstance(axis, (str, bytes)):
+        for idx, item in enumerate(axis):
+            if isinstance(item, int) and not isinstance(item, bool):
+                raw_axes.append(item)
+            else:
+                return Err(
+                    CodecError(
+                        path=("axis", str(idx)),
+                        expected="int",
+                        actual_description=runtime_type_name(item),
+                        message=f"Axis entry at index {idx} must be an integer.",
+                    )
+                )
+    else:
+        return Err(
+            CodecError(
+                path=("axis",),
+                expected="int | Sequence[int] | None",
+                actual_description=runtime_type_name(axis),
+                message=f"Unsupported axis specification type {runtime_type_name(axis)}.",
+            )
+        )
+
+    if rank is None:
+        return Ok(tuple(raw_axes))
+    normalized: list[int] = []
+    for ax in raw_axes:
+        norm = ax + rank if ax < 0 else ax
+        if norm < 0 or norm >= rank:
+            return Err(
+                CodecError(
+                    path=("axis",),
+                    expected=f"axis in [{-rank}, {rank - 1}]",
+                    actual_description=str(ax),
+                    message=f"Axis {ax} is out of bounds for rank {rank}.",
+                )
+            )
+        normalized.append(norm)
+    return Ok(tuple(normalized))
 
 
 def ensure_shape_tuple(shape: ShapeLike | TensorOperand) -> ShapeTuple:
@@ -449,8 +645,8 @@ def ensure_shape_tuple(shape: ShapeLike | TensorOperand) -> ShapeTuple:
     return ()
 
 
-def as_operand(val: TensorOrScalar | EvalValue | TensorOperand) -> TensorOperand:
-    """Narrow a `TensorOrScalar` or `EvalValue` to `TensorOperand`.
+def as_operand(val: OpValue | InterpreterValue | TensorOperand) -> TensorOperand:
+    """Narrow an `OpValue` or `InterpreterValue` to `TensorOperand`.
 
     Args:
         val: Candidate value returned by a compiler or array protocol method.
@@ -467,6 +663,9 @@ def as_operand(val: TensorOrScalar | EvalValue | TensorOperand) -> TensorOperand
             (
                 msc_core.Tensor,
                 ProxyTensor,
+                KerasTensor,
+                KerasVariable,
+                KerasShapeAndDTypeProtocol,
                 ArrayLikeProtocol,
                 NumpyConvertibleProtocol,
                 ValuesHolderProtocol,
@@ -487,7 +686,7 @@ def as_operand(val: TensorOrScalar | EvalValue | TensorOperand) -> TensorOperand
         return val
     if isinstance(val, Sequence):
         return [as_operand(item) for item in val]
-    raise TypeError(f"Unsupported tensor operand type: {type(val).__name__}")
+    raise TypeError(f"Unsupported tensor operand type: {runtime_type_name(val)}")
 
 
 __all__ = [
@@ -498,6 +697,7 @@ __all__ = [
     "CondBranchProtocol",
     "CustomGradientFnProtocol",
     "DTypeLike",
+    "DataFormatSpec",
     "DatasetMapFnProtocol",
     "EagerTensorOperand",
     "GradFnProtocol",
@@ -508,10 +708,12 @@ __all__ = [
     "NestedTensorStructure",
     "NumericScalar",
     "NumpyConvertibleProtocol",
+    "PaddingSpec",
     "RaggedTensorProtocol",
     "ScalarNumeric",
     "ScalarTensorValue",
     "ScalarValue",
+    "SeedLike",
     "ShapeLike",
     "ShapeTuple",
     "SparseTensorProtocol",
@@ -532,4 +734,9 @@ __all__ = [
     "ensure_scalar",
     "ensure_shape_tuple",
     "ensure_tensor_compatible",
+    "parse_axes_result",
+    "parse_int_shape_result",
+    "parse_scalar_result",
+    "parse_shape_result",
+    "runtime_type_name",
 ]

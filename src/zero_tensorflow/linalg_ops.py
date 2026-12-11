@@ -8,7 +8,14 @@ import math
 from collections.abc import Sequence
 
 from zero_tensorflow._typing import DTypeLike, IntTuple, TensorOperand, as_operand
-from zero_tensorflow.core_tensor import Tensor, _to_tensor, _wrap, _wrap_tensor, to_dtype
+from zero_tensorflow.core_tensor import (
+    Tensor,
+    _int_shape,
+    _to_tensor,
+    _wrap,
+    _wrap_tensor,
+    to_dtype,
+)
 from zero_tensorflow.dtypes import DType
 
 import ml_switcheroo_compiler.ops as _msc_ops
@@ -1361,7 +1368,7 @@ def _build_householder_dense(reflection_axis: Tensor) -> Tensor:
         Tensor: Dense Householder reflection matrix.
     """
     n = reflection_axis.shape[-1] if reflection_axis.shape else 1
-    dt_str = reflection_axis.dtype.value if reflection_axis.dtype is not None else "float32"
+    dt_str = reflection_axis.dtype.value
     eye_m = _to_tensor(linalg.eye(n, dtype=dt_str))
     if not reflection_axis.shape:
         return _wrap_tensor(_msc_ops.negative(eye_m))
@@ -1868,7 +1875,7 @@ class LinearOperatorScaledIdentity(LinearOperator):
         del assert_proper_shapes
         self._num_rows = int(num_rows)
         self.multiplier = Tensor(multiplier)
-        dt_str = self.multiplier.dtype.value if self.multiplier.dtype is not None else "float32"
+        dt_str = self.multiplier.dtype.value
         t_mat = linalg.eye(self._num_rows, dtype=dt_str) * self.multiplier
         super().__init__(
             dtype=self.multiplier.dtype,
@@ -2283,17 +2290,20 @@ class linalg:
         t_in = _to_tensor(input)
         if len(t_in.shape) < 2:
             return _wrap_tensor(t_in)
-        rows = t_in.shape[-2]
-        cols = t_in.shape[-1]
+        t_in_shape = _int_shape(t_in)
+        rows = t_in_shape[-2]
+        cols = t_in_shape[-1]
         r_idx = _ops.expand_dims(_ops.arange(rows), 1)
         c_idx = _ops.expand_dims(_ops.arange(cols), 0)
         cond_lower = (
-            _ops.ones((rows, cols), dtype="bool")
+            _ops.ones([rows, cols], dtype="bool")
             if num_lower < 0
-            else _msc_ops.less_equal(_msc_ops.subtract(r_idx, c_idx), _to_tensor(num_lower))
+            else _msc_ops.less_equal(
+                _msc_ops.subtract(_to_tensor(r_idx), _to_tensor(c_idx)), _to_tensor(num_lower)
+            )
         )
         cond_upper = (
-            _ops.ones((rows, cols), dtype="bool")
+            _ops.ones([rows, cols], dtype="bool")
             if num_upper < 0
             else _msc_ops.less_equal(_msc_ops.subtract(c_idx, r_idx), _to_tensor(num_upper))
         )
@@ -2578,15 +2588,17 @@ class linalg:
         t_in = Tensor(tensor)
         if _tracer.is_tracing or len(t_in.shape) <= 2:
             raw_res = _ops.eigh(_to_tensor(t_in))
-            return (_wrap_tensor(raw_res[0]), _wrap_tensor(raw_res[1]))
+            e_pair = raw_res if isinstance(raw_res, Sequence) else (raw_res, raw_res)
+            return (_wrap_tensor(e_pair[0]), _wrap_tensor(e_pair[1]))
         batch_shape = t_in.shape[:-2]
         n = t_in.shape[-1]
         val_slices: list[Tensor] = []
         vec_slices: list[Tensor] = []
         for idx in _iter_batch_indices(batch_shape):
             sub_res = _ops.eigh(_to_tensor(_slice_batch_matrix(t_in, idx)))
-            val_slices.append(_wrap_tensor(sub_res[0]))
-            vec_slices.append(_wrap_tensor(sub_res[1]))
+            sub_pair = sub_res if isinstance(sub_res, Sequence) else (sub_res, sub_res)
+            val_slices.append(_wrap_tensor(sub_pair[0]))
+            vec_slices.append(_wrap_tensor(sub_pair[1]))
         return (
             _stack_batch_results(val_slices, batch_shape, (n,), t_in.dtype),
             _stack_batch_results(vec_slices, batch_shape, (n, n), t_in.dtype),
@@ -2978,7 +2990,6 @@ class linalg:
         """
         del validate_args, name
         t_lu = _to_tensor(lower_upper)
-        n = t_lu.shape[-1] if t_lu.shape else 1
         diag_vec = as_operand(_msc_ops.tensor_diag_part(t_lu))
         lower_strict = _msc_ops.subtract(
             _to_tensor(linalg.band_part(t_lu, -1, 0)),
@@ -2986,7 +2997,7 @@ class linalg:
         )
         l_mat = _msc_ops.add(
             _to_tensor(as_operand(lower_strict)),
-            _ops.eye(n, dtype=t_lu.dtype.value),
+            _to_tensor(_ops.eye(int(_int_shape(t_lu)[-1]), dtype=t_lu.dtype.value)),
         )
         u_mat = _to_tensor(linalg.band_part(t_lu, 0, -1))
         prod = _ops.matmul(_to_tensor(l_mat), u_mat)
@@ -3268,17 +3279,19 @@ class linalg:
         t_in = Tensor(input)
         mode_str = "complete" if full_matrices else "reduced"
         if _tracer.is_tracing or len(t_in.shape) <= 2:
-            q_raw, r_raw = _ops.qr(_to_tensor(t_in), mode=mode_str)
-            return (_wrap_tensor(q_raw), _wrap_tensor(r_raw))
+            qr_out = _ops.qr(_to_tensor(t_in), mode=mode_str)
+            q_seq = qr_out if isinstance(qr_out, Sequence) else (qr_out, qr_out)
+            return (_wrap_tensor(q_seq[0]), _wrap_tensor(q_seq[1]))
         batch_shape = t_in.shape[:-2]
         m, n = t_in.shape[-2], t_in.shape[-1]
         k = m if full_matrices else min(m, n)
         q_slices: list[Tensor] = []
         r_slices: list[Tensor] = []
         for idx in _iter_batch_indices(batch_shape):
-            q_s, r_s = _ops.qr(_to_tensor(_slice_batch_matrix(t_in, idx)), mode=mode_str)
-            q_slices.append(_wrap_tensor(q_s))
-            r_slices.append(_wrap_tensor(r_s))
+            qr_sub = _ops.qr(_to_tensor(_slice_batch_matrix(t_in, idx)), mode=mode_str)
+            qr_pair = qr_sub if isinstance(qr_sub, Sequence) else (qr_sub, qr_sub)
+            q_slices.append(_wrap_tensor(qr_pair[0]))
+            r_slices.append(_wrap_tensor(qr_pair[1]))
         return (
             _stack_batch_results(q_slices, batch_shape, (m, k), t_in.dtype),
             _stack_batch_results(r_slices, batch_shape, (k, n), t_in.dtype),
@@ -3429,7 +3442,12 @@ class linalg:
                 Tensor: 2-D matrix square root `Tensor`.
             """
             t_a = _to_tensor(mat_2d)
-            vals, vecs = _ops.eigh(t_a)
+            eigh_out = _ops.eigh(t_a)
+            vals, vecs = (
+                (_to_tensor(eigh_out[0]), _to_tensor(eigh_out[1]))
+                if isinstance(eigh_out, Sequence)
+                else (t_a, t_a)
+            )
             sqrt_vals = _ops.sqrt(_ops.maximum(vals, _to_tensor(0.0, dtype=mat_2d.dtype)))
             prod = _ops.matmul(
                 _ops.matmul(vecs, _ops.diag(sqrt_vals)),
@@ -3468,7 +3486,7 @@ class linalg:
         t_in = Tensor(tensor)
         if _tracer.is_tracing or len(t_in.shape) <= 2:
             res = _ops.svd(_to_tensor(t_in), full_matrices=full_matrices, compute_uv=compute_uv)
-            if not compute_uv:
+            if not compute_uv or not isinstance(res, Sequence):
                 return _wrap_tensor(res)
             u_raw, s_raw, v_raw = res[0], res[1], res[2]
             # TensorFlow's tf.linalg.svd returns (s, u, v) where A = u @ diag(s) @ v^T
@@ -3490,7 +3508,7 @@ class linalg:
                 full_matrices=full_matrices,
                 compute_uv=compute_uv,
             )
-            if not compute_uv:
+            if not compute_uv or not isinstance(sub, Sequence):
                 s_slices.append(_wrap_tensor(sub))
             else:
                 s_slices.append(_wrap_tensor(sub[1]))

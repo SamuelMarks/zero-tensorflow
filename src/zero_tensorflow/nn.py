@@ -15,18 +15,20 @@ from zero_tensorflow.array_ops import (
 )
 from zero_tensorflow.array_ops import one_hot as _tf_one_hot
 from zero_tensorflow.core_stubs import space_to_batch
-from zero_tensorflow.core_tensor import Tensor, _to_tensor, _wrap_tensor, to_dtype
+from zero_tensorflow.core_tensor import Tensor, _int_shape, _to_tensor, _wrap_tensor, to_dtype
 from zero_tensorflow.dtypes import DType
+from zero_tensorflow.errors_adt import ConfigurationFault, ZeroTensorFlowValueError
 from zero_tensorflow.math_ops import math as _tf_math
 from zero_tensorflow.sparse import SparseTensor
 
 import ml_switcheroo_compiler.core as msc_core
 import ml_switcheroo_compiler.ops as _ops
-from ml_switcheroo_compiler.core.tensor import as_tensor_obj
-from ml_switcheroo_compiler.ops.nn.conv1d import conv1d as _msc_conv1d
+from ml_switcheroo_compiler.core.tensor import ensure_tensor
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from zero_keras import activations as k_activations
 from zero_keras import ops as k_ops
+from zero_keras.tensors import KerasTensor
+from zero_keras.tensors import Variable as KerasVariable
 
 __all__ = [
     "RNNCellDeviceWrapper",
@@ -147,7 +149,9 @@ def _check_none(features: TensorOperand) -> None:
         raise ValueError("features cannot be None")
 
 
-def _unwrap_k(res: msc_core.Tensor | _DataWrapperProtocol) -> msc_core.Tensor:
+def _unwrap_k(
+    res: msc_core.Tensor | KerasTensor | KerasVariable | _DataWrapperProtocol | TensorOperand,
+) -> msc_core.Tensor:
     """Unwrap a `zero_keras` activation or op output into a compiler `Tensor`.
 
     Args:
@@ -158,7 +162,9 @@ def _unwrap_k(res: msc_core.Tensor | _DataWrapperProtocol) -> msc_core.Tensor:
     """
     if isinstance(res, msc_core.Tensor):
         return res
-    return res.data
+    if isinstance(res, _DataWrapperProtocol) and isinstance(res.data, msc_core.Tensor):
+        return res.data
+    return _to_tensor(res)
 
 
 def _wrap_single(x: msc_core.Tensor) -> Tensor:
@@ -311,10 +317,8 @@ def avg_pool3d(
     Returns:
         Tensor: Pooled 3D output tensor.
     """
-    del data_format, name, args
-    return _wrap_single(
-        _unwrap_k(k_ops.average_pool(_to_tensor(input), ksize, strides, padding, **kwargs))
-    )
+    del data_format, name, args, kwargs
+    return _wrap_single(_unwrap_k(k_ops.average_pool(_to_tensor(input), ksize, strides, padding)))
 
 
 def batch_norm_with_global_normalization(
@@ -353,14 +357,20 @@ def batch_norm_with_global_normalization(
         Tensor: Normalized tensor.
 
     Raises:
-        NotImplementedError: If required normalization operands are omitted.
+        ZeroTensorFlowValueError: If required normalization operands are omitted.
     """
     del name, args, kwargs
     eff_t = t if t is not None else input
     eff_m = m if m is not None else mean
     eff_v = v if v is not None else variance
     if eff_t is None or eff_m is None or eff_v is None or beta is None:
-        raise NotImplementedError("batch_norm_with_global_normalization requires t, m, v, and beta")
+        raise ZeroTensorFlowValueError(
+            ConfigurationFault(
+                component="tf.nn.batch_norm_with_global_normalization",
+                parameter="t/m/v/beta",
+                reason="batch_norm_with_global_normalization requires t, m, v, and beta",
+            )
+        )
     t_in = _to_tensor(eff_t)
     m_in = _to_tensor(eff_m, dtype=t_in.dtype)
     v_in = _to_tensor(eff_v, dtype=t_in.dtype)
@@ -459,14 +469,13 @@ def conv1d(
             else int(dilations if isinstance(dilations, int) else 1)
         )
     )
-    out = as_tensor_obj(
-        _msc_conv1d(
+    out = _unwrap_k(
+        k_ops.conv(
             t_in,
             _to_tensor(filters),
             strides=stride_val,
-            padding=padding.upper(),
-            lhs_dilation=1,
-            rhs_dilation=dilation_val,
+            padding=padding.lower(),
+            dilation_rate=dilation_val,
         )
     )
     if is_ncw and len(out.shape) == 3:
@@ -565,11 +574,17 @@ def conv2d_transpose(
         Tensor: Transposed 2-D convolution output tensor.
 
     Raises:
-        NotImplementedError: If called without required input arguments.
+        ZeroTensorFlowValueError: If called without required input arguments.
     """
     del data_format, dilations, name, args
     if input is None and "inputs" not in kwargs:
-        raise NotImplementedError("conv2d_transpose requires input and filters arguments")
+        raise ZeroTensorFlowValueError(
+            ConfigurationFault(
+                component="tf.nn.conv2d_transpose",
+                parameter="input",
+                reason="conv2d_transpose requires input and filters arguments",
+            )
+        )
     eff_in = kwargs.pop("inputs", input)
     eff_strides = (
         output_shape
@@ -584,7 +599,6 @@ def conv2d_transpose(
                 _to_tensor(filters),
                 eff_strides,
                 eff_padding,
-                **kwargs,
             )
         )
     )
@@ -683,11 +697,17 @@ def conv3d_transpose(
         Tensor: Transposed 3-D convolution output tensor.
 
     Raises:
-        NotImplementedError: If called without required input arguments.
+        ZeroTensorFlowValueError: If called without required input arguments.
     """
     del data_format, dilations, name, args
     if input is None and "inputs" not in kwargs:
-        raise NotImplementedError("conv3d_transpose requires input and filters arguments")
+        raise ZeroTensorFlowValueError(
+            ConfigurationFault(
+                component="tf.nn.conv3d_transpose",
+                parameter="input",
+                reason="conv3d_transpose requires input and filters arguments",
+            )
+        )
     eff_in = kwargs.pop("inputs", input)
     eff_strides = (
         output_shape
@@ -702,7 +722,6 @@ def conv3d_transpose(
                 _to_tensor(filters),
                 eff_strides,
                 eff_padding,
-                **kwargs,
             )
         )
     )
@@ -732,7 +751,7 @@ def crelu(
     t = _to_tensor(features)
     pos = _ops.maximum(t, _to_tensor(0.0, dtype=t.dtype))
     neg = _ops.maximum(_ops.negative(t), _to_tensor(0.0, dtype=t.dtype))
-    return _wrap_single(as_tensor_obj(_ops.concatenate([pos, neg], axis=axis)))
+    return _wrap_single(ensure_tensor(_ops.concatenate([pos, neg], axis=axis)))
 
 
 def ctc_loss(
@@ -765,6 +784,7 @@ def ctc_loss(
         Tensor: CTC loss tensor.
     """
     del logits_time_major, unique, blank_index, name, args
+    del kwargs
     return _wrap_single(
         _unwrap_k(
             k_ops.ctc_loss(
@@ -772,7 +792,6 @@ def ctc_loss(
                 _to_tensor(logits),
                 _to_tensor(label_length),
                 _to_tensor(logit_length),
-                **kwargs,
             )
         )
     )
@@ -822,6 +841,7 @@ def depthwise_conv2d(
         sp_dil: int | tuple[int, int] = (int(dilations[0]), int(dilations[1]))
     else:
         sp_dil = int(dilations) if isinstance(dilations, int) else 1
+    del kwargs
     out = _unwrap_k(
         k_ops.depthwise_conv(
             t_in,
@@ -829,7 +849,6 @@ def depthwise_conv2d(
             strides=sp_strides,
             padding=padding.upper(),
             dilation_rate=sp_dil,
-            **kwargs,
         )
     )
     if is_nchw and len(out.shape) == 4:
@@ -865,16 +884,16 @@ def dropout(
 
 def elu(
     features: TensorOperand,
-    *args: TensorOperand,
     name: str | None = None,
+    *args: TensorOperand,
     **kwargs: TensorOperand,
 ) -> Tensor:
     """Compute the exponential linear unit: `exp(features) - 1` if `< 0`, `features` otherwise.
 
     Args:
         features: Input `Tensor`.
-        *args: Additional positional arguments.
         name: Optional name for the operation.
+        *args: Additional positional arguments.
         **kwargs: Additional keyword arguments.
 
     Returns:
@@ -950,11 +969,17 @@ def fractional_max_pool(
         tuple[Tensor, Tensor, Tensor]: Tuple `(output, row_pooling_sequence, col_pooling_sequence)`.
 
     Raises:
-        NotImplementedError: If `value` is not provided.
+        ZeroTensorFlowValueError: If `value` is not provided.
     """
     del pseudo_random, seed, name
     if value is None:
-        raise NotImplementedError("fractional_max_pool requires an input value tensor")
+        raise ZeroTensorFlowValueError(
+            ConfigurationFault(
+                component="tf.nn.fractional_max_pool",
+                parameter="value",
+                reason="fractional_max_pool requires an input value tensor",
+            )
+        )
     t_val = Tensor(value)
     shape = t_val.shape
     h = shape[1] if len(shape) >= 4 else 1
@@ -993,13 +1018,13 @@ def fractional_max_pool(
             pooled_cell = _ops.max(_ops.max(patch, axis=1, keepdims=True), axis=2, keepdims=True)
             cols_pooled.append(pooled_cell)
         row_cat = (
-            as_tensor_obj(_ops.concatenate(cols_pooled, axis=2))
+            ensure_tensor(_ops.concatenate(cols_pooled, axis=2))
             if len(cols_pooled) > 1
             else cols_pooled[0]
         )
         rows_pooled.append(row_cat)
     full_out = (
-        as_tensor_obj(_ops.concatenate(rows_pooled, axis=1))
+        ensure_tensor(_ops.concatenate(rows_pooled, axis=1))
         if len(rows_pooled) > 1
         else rows_pooled[0]
     )
@@ -1084,15 +1109,22 @@ def local_response_normalization(
         Tensor: Normalized tensor.
 
     Raises:
-        NotImplementedError: If `input` is not provided.
+        ZeroTensorFlowValueError: If `input` is not provided.
     """
     del name, args, kwargs
     if input is None:
-        raise NotImplementedError("local_response_normalization requires an input tensor")
+        raise ZeroTensorFlowValueError(
+            ConfigurationFault(
+                component="tf.nn.local_response_normalization",
+                parameter="input",
+                reason="local_response_normalization requires an input tensor",
+            )
+        )
     t_in = _to_tensor(input)
     sq = _ops.multiply(t_in, t_in)
-    channels = t_in.shape[-1] if t_in.shape else 1
-    rank = len(t_in.shape)
+    t_in_shape = _int_shape(t_in)
+    channels = t_in_shape[-1] if t_in_shape else 1
+    rank = len(t_in_shape)
     if depth_radius > 0 and channels > 1 and rank >= 1:
         last_axis = rank - 1
         channel_sums: list[msc_core.Tensor] = []
@@ -1101,7 +1133,7 @@ def local_response_normalization(
             end_d = min(channels, d + depth_radius + 1)
             window = _unwrap_k(k_ops.slice(sq, last_axis, start_d, end_d, 1))
             channel_sums.append(_ops.sum(window, axis=-1, keepdims=True))
-        sq_sum = as_tensor_obj(_ops.concatenate(channel_sums, axis=-1))
+        sq_sum = ensure_tensor(_ops.concatenate(channel_sums, axis=-1))
     else:
         sq_sum = sq
     denom_base = _ops.add(
@@ -1251,10 +1283,8 @@ def max_pool3d(
     Returns:
         Tensor: 3D max-pooled tensor.
     """
-    del data_format, name, args
-    return _wrap_single(
-        _unwrap_k(k_ops.max_pool(_to_tensor(input), ksize, strides, padding, **kwargs))
-    )
+    del data_format, name, args, kwargs
+    return _wrap_single(_unwrap_k(k_ops.max_pool(_to_tensor(input), ksize, strides, padding)))
 
 
 def moments(
@@ -1351,11 +1381,17 @@ def nce_loss(
         Tensor: 1-D `Tensor` of shape `[batch_size]` with NCE loss per example.
 
     Raises:
-        NotImplementedError: If required arguments (`weights`, `biases`, `labels`, `inputs`) are omitted.
+        ZeroTensorFlowValueError: If required arguments (`weights`, `biases`, `labels`, `inputs`) are omitted.
     """
     del num_sampled, num_true, sampled_values, remove_accidental_hits, name
     if weights is None or biases is None or labels is None or inputs is None:
-        raise NotImplementedError("nce_loss requires weights, biases, labels, and inputs")
+        raise ZeroTensorFlowValueError(
+            ConfigurationFault(
+                component="tf.nn.nce_loss",
+                parameter="weights/biases/labels/inputs",
+                reason="nce_loss requires weights, biases, labels, and inputs",
+            )
+        )
     t_w = _to_tensor(weights)
     t_b = _to_tensor(biases, dtype=t_w.dtype)
     t_in = _to_tensor(inputs, dtype=t_w.dtype)
@@ -1363,7 +1399,8 @@ def nce_loss(
         _unwrap_k(k_ops.matmul(t_in, _unwrap_k(k_ops.transpose(t_w)))),
         t_b,
     )
-    classes = logits.shape[-1] if logits.shape else max(1, num_classes)
+    logits_shape = _int_shape(logits)
+    classes = logits_shape[-1] if logits_shape else max(1, num_classes)
     t_lbl = _to_tensor(labels)
     if len(t_lbl.shape) >= 2:
         t_lbl = _unwrap_k(k_ops.squeeze(t_lbl, axis=-1))
@@ -1374,24 +1411,24 @@ def nce_loss(
 
 def relu(
     features: TensorOperand,
-    *args: TensorOperand,
     name: str | None = None,
+    *args: TensorOperand,
     **kwargs: TensorOperand,
 ) -> Tensor:
     """Compute rectified linear activation: `max(features, 0)`.
 
     Args:
         features: Input `Tensor`.
-        *args: Additional positional arguments.
         name: Optional name for the operation.
+        *args: Additional positional arguments.
         **kwargs: Additional keyword arguments.
 
     Returns:
         Tensor: ReLU activated tensor.
     """
-    del name
+    del name, args, kwargs
     _check_none(features)
-    return _wrap_single(_unwrap_k(k_activations.relu(_to_tensor(features), *args, **kwargs)))
+    return _wrap_single(_unwrap_k(k_activations.relu(_to_tensor(features))))
 
 
 def sampled_softmax_loss(
@@ -1426,12 +1463,16 @@ def sampled_softmax_loss(
         Tensor: 1-D `Tensor` of shape `[batch_size]` with sampled softmax loss per example.
 
     Raises:
-        NotImplementedError: If required arguments (`weights`, `biases`, `labels`, `inputs`) are omitted.
+        ZeroTensorFlowValueError: If required arguments (`weights`, `biases`, `labels`, `inputs`) are omitted.
     """
     del num_sampled, num_true, sampled_values, remove_accidental_hits, seed, name
     if weights is None or biases is None or labels is None or inputs is None:
-        raise NotImplementedError(
-            "sampled_softmax_loss requires weights, biases, labels, and inputs"
+        raise ZeroTensorFlowValueError(
+            ConfigurationFault(
+                component="tf.nn.sampled_softmax_loss",
+                parameter="weights/biases/labels/inputs",
+                reason="sampled_softmax_loss requires weights, biases, labels, and inputs",
+            )
         )
     t_w = _to_tensor(weights)
     t_b = _to_tensor(biases, dtype=t_w.dtype)
@@ -1440,7 +1481,8 @@ def sampled_softmax_loss(
         _unwrap_k(k_ops.matmul(t_in, _unwrap_k(k_ops.transpose(t_w)))),
         t_b,
     )
-    classes = logits.shape[-1] if logits.shape else max(1, num_classes)
+    logits_shape = _int_shape(logits)
+    classes = logits_shape[-1] if logits_shape else max(1, num_classes)
     t_lbl = _to_tensor(labels)
     if len(t_lbl.shape) >= 2:
         t_lbl = _unwrap_k(k_ops.squeeze(t_lbl, axis=-1))
@@ -1450,16 +1492,16 @@ def sampled_softmax_loss(
 
 def selu(
     features: TensorOperand,
-    *args: TensorOperand,
     name: str | None = None,
+    *args: TensorOperand,
     **kwargs: TensorOperand,
 ) -> Tensor:
     """Compute scaled exponential linear: `scale * alpha * (exp(features) - 1)` if `< 0`.
 
     Args:
         features: Input `Tensor`.
-        *args: Additional positional arguments.
         name: Optional name for the operation.
+        *args: Additional positional arguments.
         **kwargs: Additional keyword arguments.
 
     Returns:
@@ -1531,6 +1573,7 @@ def separable_conv2d(
         sp_dil: int | tuple[int, int] = (int(dilations[0]), int(dilations[1]))
     else:
         sp_dil = int(dilations) if isinstance(dilations, int) else 1
+    del kwargs
     out = _unwrap_k(
         k_ops.separable_conv(
             t_in,
@@ -1539,7 +1582,6 @@ def separable_conv2d(
             strides=sp_strides,
             padding=padding.upper(),
             dilation_rate=sp_dil,
-            **kwargs,
         )
     )
     if is_nchw and len(out.shape) == 4:
@@ -1549,16 +1591,16 @@ def separable_conv2d(
 
 def sigmoid(
     x: TensorOperand,
-    *args: TensorOperand,
     name: str | None = None,
+    *args: TensorOperand,
     **kwargs: TensorOperand,
 ) -> Tensor:
     """Compute sigmoid of `x` element-wise (`1 / (1 + exp(-x))`).
 
     Args:
         x: Input `Tensor`.
-        *args: Additional positional arguments.
         name: Optional name for the operation.
+        *args: Additional positional arguments.
         **kwargs: Additional keyword arguments.
 
     Returns:
@@ -1728,7 +1770,8 @@ def sparse_softmax_cross_entropy_with_logits(
     """
     del name
     t_logits = _to_tensor(logits)
-    num_classes = t_logits.shape[-1] if t_logits.shape else 1
+    t_logits_shape = _int_shape(t_logits)
+    num_classes = t_logits_shape[-1] if t_logits_shape else 1
     one_hot_labels = _to_tensor(
         _tf_one_hot(_to_tensor(labels), num_classes, dtype=t_logits.dtype.value)
     )
@@ -1766,16 +1809,16 @@ def swish(
 
 def tanh(
     x: TensorOperand,
-    *args: TensorOperand,
     name: str | None = None,
+    *args: TensorOperand,
     **kwargs: TensorOperand,
 ) -> Tensor:
     """Compute hyperbolic tangent of `x` element-wise.
 
     Args:
         x: Input `Tensor`.
-        *args: Additional positional arguments.
         name: Optional name for the operation.
+        *args: Additional positional arguments.
         **kwargs: Additional keyword arguments.
 
     Returns:
@@ -2156,13 +2199,15 @@ def bias_add(
     del name
     t_val = _to_tensor(value)
     t_bias = _to_tensor(bias, dtype=t_val.dtype)
+    t_val_shape = _int_shape(t_val)
+    t_bias_shape = _int_shape(t_bias)
     if (
         data_format is not None
         and data_format.upper().startswith("NC")
-        and len(t_val.shape) >= 3
-        and len(t_bias.shape) == 1
+        and len(t_val_shape) >= 3
+        and len(t_bias_shape) == 1
     ):
-        b_shape = (1, t_bias.shape[0], *(1 for _ in range(len(t_val.shape) - 2)))
+        b_shape = [1, t_bias_shape[0], *(1 for _ in range(len(t_val_shape) - 2))]
         t_bias = _unwrap_k(k_ops.reshape(t_bias, b_shape))
     return _wrap_single(_ops.add(t_val, t_bias))
 
@@ -2234,10 +2279,11 @@ def compute_average_loss(
     t_loss = _to_tensor(0.0 if per_example_loss is None else per_example_loss)
     if sample_weight is not None:
         t_loss = _ops.multiply(t_loss, _to_tensor(sample_weight, dtype=t_loss.dtype))
+    t_loss_shape = _int_shape(t_loss)
     denom = (
         float(global_batch_size)
         if global_batch_size is not None
-        else float(max(1, t_loss.shape[0] if t_loss.shape else 1))
+        else float(max(1, t_loss_shape[0] if t_loss_shape else 1))
     )
     return _wrap_single(_ops.divide(_ops.sum(t_loss), _to_tensor(denom, dtype=t_loss.dtype)))
 
@@ -2372,7 +2418,7 @@ def ctc_beam_search_decoder(
     num_paths = max(1, int(top_paths))
     base_lp = _ops.negative(_to_tensor(neg_sum))
     log_probs = _wrap_single(
-        as_tensor_obj(_ops.concatenate([base_lp for _ in range(num_paths)], axis=-1))
+        ensure_tensor(_ops.concatenate([base_lp for _ in range(num_paths)], axis=-1))
         if num_paths > 1
         else base_lp
     )
@@ -2887,11 +2933,17 @@ def fractional_avg_pool(
         tuple[Tensor, Tensor, Tensor]: `(output, row_pooling_sequence, col_pooling_sequence)`.
 
     Raises:
-        NotImplementedError: If `value` is not provided.
+        ZeroTensorFlowValueError: If `value` is not provided.
     """
     del pseudo_random, seed, name
     if value is None:
-        raise NotImplementedError("fractional_avg_pool requires an input value tensor")
+        raise ZeroTensorFlowValueError(
+            ConfigurationFault(
+                component="tf.nn.fractional_avg_pool",
+                parameter="value",
+                reason="fractional_avg_pool requires an input value tensor",
+            )
+        )
     t_val = Tensor(value)
     shape = t_val.shape
     h = shape[1] if len(shape) >= 4 else 1
@@ -2930,13 +2982,13 @@ def fractional_avg_pool(
             pooled_cell = _ops.mean(_ops.mean(patch, axis=1, keepdims=True), axis=2, keepdims=True)
             cols_pooled.append(pooled_cell)
         row_cat = (
-            as_tensor_obj(_ops.concatenate(cols_pooled, axis=2))
+            ensure_tensor(_ops.concatenate(cols_pooled, axis=2))
             if len(cols_pooled) > 1
             else cols_pooled[0]
         )
         rows_pooled.append(row_cat)
     full_out = (
-        as_tensor_obj(_ops.concatenate(rows_pooled, axis=1))
+        ensure_tensor(_ops.concatenate(rows_pooled, axis=1))
         if len(rows_pooled) > 1
         else rows_pooled[0]
     )

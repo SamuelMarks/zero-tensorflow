@@ -20,6 +20,7 @@ from zero_tensorflow._typing import (
 )
 from zero_tensorflow.core_tensor import (
     Tensor,
+    _int_shape,
     _to_tensor,
     _wrap,
     _wrap_tensor,
@@ -46,13 +47,13 @@ from zero_tensorflow.spec_types import TensorShape
 import ml_switcheroo_compiler.core as msc_core
 import ml_switcheroo_compiler.ops as _ops
 from ml_switcheroo_compiler.core.config import config as _compiler_config
-from ml_switcheroo_compiler.core.shape import TensorOrScalar
+from ml_switcheroo_compiler.core.shape import OpValue
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from zero_keras import initializers as _k_initializers
 from zero_keras import ops as _k_ops
 
 
-def _to_py_data(val: Tensor | TensorOperand | TensorOrScalar) -> NestedTensorData:
+def _to_py_data(val: Tensor | TensorOperand | OpValue) -> NestedTensorData:
     """Convert a tensor or array-like operand into nested Python lists/scalars.
 
     Args:
@@ -65,7 +66,7 @@ def _to_py_data(val: Tensor | TensorOperand | TensorOrScalar) -> NestedTensorDat
         return _to_py_data(val.numpy())
     if isinstance(val, ArrayLikeProtocol):
         return val.tolist()
-    if isinstance(val, (builtins.list, builtins.tuple)):
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
         return [_to_py_data(item) for item in val]
     return val if isinstance(val, (int, float, bool, builtins.complex, str, bytes)) else None
 
@@ -295,8 +296,10 @@ def searchsorted(
     seq_flat = _flatten_floats(_to_py_data(t_seq))
     val_flat = _flatten_floats(_to_py_data(t_vals))
     bisect_fn = bisect.bisect_right if side.lower() == "right" else bisect.bisect_left
-    seq_len = max(1, t_seq.shape[-1]) if t_seq.shape else max(1, len(seq_flat))
-    val_len = max(1, t_vals.shape[-1]) if t_vals.shape else max(1, len(val_flat))
+    seq_shape = _int_shape(t_seq)
+    val_shape = _int_shape(t_vals)
+    seq_len = max(1, seq_shape[-1]) if seq_shape else max(1, len(seq_flat))
+    val_len = max(1, val_shape[-1]) if val_shape else max(1, len(val_flat))
     seq_rows = [seq_flat[i : i + seq_len] for i in builtins.range(0, len(seq_flat), seq_len)] or [
         []
     ]
@@ -309,8 +312,8 @@ def searchsorted(
         indices.extend(bisect_fn(s_row, v) for v in v_row)
     target_dtype = to_dtype(out_type) if out_type is not None else DType.Int32
     res_t = _to_tensor(indices, dtype=target_dtype)
-    if t_vals.shape:
-        res_t = _k_ops.reshape(res_t, t_vals.shape)
+    if val_shape:
+        res_t = _to_tensor(_k_ops.reshape(res_t, val_shape))
     return _wrap_tensor(res_t)
 
 
@@ -436,12 +439,13 @@ def batch_to_space(
     )
     m_dims = len(b_shape)
     block_prod = int(math.prod(b_shape))
-    if len(t_in.shape) < 1 + m_dims or t_in.shape[0] % block_prod != 0:
+    in_shape = _int_shape(t_in)
+    if len(in_shape) < 1 + m_dims or in_shape[0] % block_prod != 0:
         return _wrap_tensor(t_in)
 
-    orig_batch = t_in.shape[0] // block_prod
-    spatial_in = builtins.list(t_in.shape[1 : 1 + m_dims])
-    rem_shape = builtins.list(t_in.shape[1 + m_dims :])
+    orig_batch = in_shape[0] // block_prod
+    spatial_in = builtins.list(in_shape[1 : 1 + m_dims])
+    rem_shape = builtins.list(in_shape[1 + m_dims :])
 
     split_batch_shape = (*b_shape, orig_batch, *spatial_in, *rem_shape)
     reshaped = _k_ops.reshape(t_in, split_batch_shape)
@@ -452,8 +456,8 @@ def batch_to_space(
     perm.extend(range(2 * m_dims + 1, len(split_batch_shape)))
     transposed = _k_ops.transpose(reshaped, perm)
 
-    merged_spatial = [s_len * b_len for s_len, b_len in zip(spatial_in, b_shape)]
-    cur = _k_ops.reshape(transposed, (orig_batch, *merged_spatial, *rem_shape))
+    merged_spatial = [s_len * b_len for s_len, b_len in zip(spatial_in, b_shape, strict=False)]
+    cur = _to_tensor(_k_ops.reshape(transposed, (orig_batch, *merged_spatial, *rem_shape)))
 
     py_crops = _to_py_data(crops) if crops is not None else [[0, 0] for _ in range(m_dims)]
     crop_pairs: builtins.list[builtins.tuple[int, int]] = [
@@ -467,8 +471,10 @@ def batch_to_space(
     for axis_idx, (c_start, c_end) in enumerate(crop_pairs):
         if c_start > 0 or c_end > 0:
             spatial_axis = axis_idx + 1
-            dim_len = cur.shape[spatial_axis]
-            cur = _k_ops.slice(cur, spatial_axis, c_start, max(c_start, dim_len - c_end), 1)
+            dim_len = _int_shape(cur)[spatial_axis]
+            cur = _to_tensor(
+                _k_ops.slice(cur, spatial_axis, c_start, max(c_start, dim_len - c_end), 1)
+            )
     return _wrap_tensor(cur)
 
 
@@ -493,9 +499,10 @@ def space_to_depth(
     if input is None:
         return None
     t_in = _to_tensor(input)
-    if len(t_in.shape) != 4 or block_size <= 1:
+    in_shape = _int_shape(t_in)
+    if len(in_shape) != 4 or block_size <= 1:
         return _wrap_tensor(t_in)
-    b, h, w, c = t_in.shape
+    b, h, w, c = in_shape
     reshaped = _k_ops.reshape(
         t_in, (b, h // block_size, block_size, w // block_size, block_size, c)
     )
@@ -528,9 +535,10 @@ def depth_to_space(
     if input is None:
         return None
     t_in = _to_tensor(input)
-    if len(t_in.shape) != 4 or block_size <= 1:
+    in_shape = _int_shape(t_in)
+    if len(in_shape) != 4 or block_size <= 1:
         return _wrap_tensor(t_in)
-    b, h, w, c = t_in.shape
+    b, h, w, c = in_shape
     out_c = c // (block_size * block_size)
     reshaped = _k_ops.reshape(t_in, (b, h, w, block_size, block_size, out_c))
     transposed = _k_ops.transpose(reshaped, [0, 1, 3, 2, 4, 5])
@@ -563,15 +571,17 @@ def boolean_mask(
     t_mask = _to_tensor(mask)
     if _tracer.is_tracing or not _compiler_config.eager_mode:
         return _wrap_tensor(as_operand(_ops.boolean_mask(t_in, t_mask)))
-    eff_axis = 0 if axis is None else (axis if axis >= 0 else max(0, len(t_in.shape) + axis))
+    in_shape = _int_shape(t_in)
+    mask_shape = _int_shape(t_mask)
+    eff_axis = 0 if axis is None else (axis if axis >= 0 else max(0, len(in_shape) + axis))
     if eff_axis == 0:
         return _wrap_tensor(t_in)[_wrap_tensor(t_mask)]
-    k_rank = max(1, len(t_mask.shape))
+    k_rank = max(1, len(mask_shape))
     flat_mask = [v != 0.0 for v in _flatten_floats(_to_py_data(t_mask))]
     true_indices = [i for i, flag in enumerate(flat_mask) if flag]
-    lead_shape = t_in.shape[:eff_axis]
-    masked_shape = t_in.shape[eff_axis : eff_axis + k_rank]
-    trail_shape = t_in.shape[eff_axis + k_rank :]
+    lead_shape = in_shape[:eff_axis]
+    masked_shape = in_shape[eff_axis : eff_axis + k_rank]
+    trail_shape = in_shape[eff_axis + k_rank :]
     collapsed_dim = int(math.prod(masked_shape)) if masked_shape else 1
     reshaped = _to_tensor(_k_ops.reshape(t_in, (*lead_shape, collapsed_dim, *trail_shape)))
     if not true_indices:
@@ -605,7 +615,7 @@ def broadcast_dynamic_shape(
     padded_x = [1] * (max_len - len(dims_x)) + dims_x
     padded_y = [1] * (max_len - len(dims_y)) + dims_y
     out: builtins.list[int] = []
-    for dx, dy in zip(padded_x, padded_y):
+    for dx, dy in zip(padded_x, padded_y, strict=False):
         if dx == dy or dy == 1:
             out.append(dx)
         elif dx == 1:
@@ -643,7 +653,7 @@ def broadcast_static_shape(
     padded_x: builtins.list[int | None] = pad_x + dims_x
     padded_y: builtins.list[int | None] = pad_y + dims_y
     out: builtins.list[int | None] = []
-    for dx, dy in zip(padded_x, padded_y):
+    for dx, dy in zip(padded_x, padded_y, strict=False):
         if dx == dy or dy == 1:
             out.append(dx)
         elif dx == 1:
@@ -768,11 +778,12 @@ def complex(
         return None
     r_vals = _flatten_floats(_to_py_data(real))
     i_vals = _flatten_floats(_to_py_data(imag)) if imag is not None else [0.0] * len(r_vals)
-    c_vals = [builtins.complex(r, i) for r, i in zip(r_vals, i_vals)]
+    c_vals = [builtins.complex(r, i) for r, i in zip(r_vals, i_vals, strict=False)]
     t_real = _to_tensor(real)
-    if not t_real.shape:
+    real_shape = _int_shape(t_real)
+    if not real_shape:
         return Tensor(c_vals[0] if c_vals else builtins.complex(0.0, 0.0), dtype=DType.Complex64)
-    return _wrap_tensor(_k_ops.reshape(_to_tensor(c_vals, dtype=DType.Complex64), t_real.shape))
+    return _wrap_tensor(_k_ops.reshape(_to_tensor(c_vals, dtype=DType.Complex64), real_shape))
 
 
 def constant(
@@ -800,11 +811,11 @@ def constant(
     t = _to_tensor(value, dtype=dtype)
     if shape is not None:
         target_shape = builtins.tuple(int(d) for d in shape)
-        if not t.shape:
+        if not _int_shape(t):
             scalar_f = _to_float(_to_py_data(t))
-            t = _k_ops.full(target_shape, scalar_f, dtype=t.dtype.value)
+            t = _to_tensor(_k_ops.full(target_shape, scalar_f, dtype=t.dtype.value))
         else:
-            t = _k_ops.reshape(t, target_shape)
+            t = _to_tensor(_k_ops.reshape(t, target_shape))
     return _wrap_tensor(t)
 
 
@@ -937,7 +948,7 @@ def conv(
     name: str | None = None,
     *args: Tensor | TensorOperand,
     **kwargs: Tensor | TensorOperand,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> Tensor | builtins.tuple[Tensor, ...] | builtins.list[Tensor]:
     """Compute N-D convolution of `input` and `filter`.
 
     Args:
@@ -955,7 +966,7 @@ def conv(
         **kwargs: Additional keyword operation arguments.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Convolved `Tensor`.
+        Tensor | tuple[Tensor, ...] | list[Tensor]: Convolved `Tensor`.
     """
     del (
         strides,
@@ -966,9 +977,10 @@ def conv(
         batch_dims,
         groups,
         name,
+        kwargs,
     )
     pos = [x for x in (input, filter, *args) if x is not None]
-    return _wrap(_k_ops.conv(*[_to_tensor(a) for a in pos], **kwargs))
+    return _wrap(_k_ops.conv(*[_to_tensor(a) for a in pos]))
 
 
 def conv2d_backprop_filter_v2(
@@ -1080,7 +1092,7 @@ def cumsum(
     name: str | None = None,
     *args: Tensor | TensorOperand,
     **kwargs: Tensor | TensorOperand,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> Tensor | builtins.tuple[Tensor, ...] | builtins.list[Tensor]:
     """Compute the cumulative sum of the tensor `x` along `axis`.
 
     Args:
@@ -1093,11 +1105,11 @@ def cumsum(
         **kwargs: Additional keyword operation arguments.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Cumulative sum `Tensor`.
+        Tensor | tuple[Tensor, ...] | list[Tensor]: Cumulative sum `Tensor`.
     """
-    del exclusive, reverse, name
-    pos = [a for a in (x, *args) if a is not None]
-    return _wrap(_k_ops.cumsum(*[_to_tensor(a) for a in pos], axis=axis, **kwargs))
+    del exclusive, reverse, name, kwargs
+    first_x = x if x is not None else (args[0] if args else 0.0)
+    return _wrap(_k_ops.cumsum(_to_tensor(first_x), axis=axis))
 
 
 def dynamic_partition(
@@ -1122,10 +1134,12 @@ def dynamic_partition(
         return None
     t_data = _to_tensor(data)
     t_parts = _to_tensor(partitions)
+    data_shape = _int_shape(t_data)
+    parts_shape = _int_shape(t_parts)
     n_parts = max(1, int(num_partitions))
-    p_ndim = max(1, len(t_parts.shape))
-    inner_shape = t_data.shape[p_ndim:] if len(t_data.shape) >= p_ndim else ()
-    num_slices = int(math.prod(t_data.shape[:p_ndim])) if t_data.shape[:p_ndim] else 1
+    p_ndim = max(1, len(parts_shape))
+    inner_shape = data_shape[p_ndim:] if len(data_shape) >= p_ndim else ()
+    num_slices = int(math.prod(data_shape[:p_ndim])) if data_shape[:p_ndim] else 1
     reshaped = _to_tensor(_k_ops.reshape(t_data, (num_slices, *inner_shape)))
     parts = _flatten_ints(_to_py_data(t_parts))
     out: builtins.list[Tensor] = []
@@ -1170,12 +1184,13 @@ def dynamic_stitch(
     slice_shape: builtins.tuple[int, ...] = ()
     first_dtype = DType.Float32.as_compiler_dtype
     max_idx = -1
-    for ind_item, dat_item in zip(idx_seq, dat_seq):
+    for ind_item, dat_item in zip(idx_seq, dat_seq, strict=False):
         t_ind = _to_tensor(ind_item)
         t_dat = _to_tensor(dat_item)
         first_dtype = t_dat.dtype
-        ind_rank = len(t_ind.shape)
-        slice_shape = t_dat.shape[ind_rank:] if len(t_dat.shape) >= ind_rank else ()
+        ind_rank = len(_int_shape(t_ind))
+        dat_shape = _int_shape(t_dat)
+        slice_shape = dat_shape[ind_rank:] if len(dat_shape) >= ind_rank else ()
         flat_inds = _flatten_ints(_to_py_data(t_ind))
         num_k = len(flat_inds)
         if num_k > 0:
@@ -1218,7 +1233,7 @@ def _extract_edit_sequences(
         return (batch_shape, {bk: [v for _, v in sorted(items)] for bk, items in grouped.items()})
 
     t_in = _to_tensor(inp)
-    d_shape_dense = t_in.shape
+    d_shape_dense = _int_shape(t_in)
     batch_shape_d = d_shape_dense[:-1] if len(d_shape_dense) >= 2 else (1,)
     seq_len = d_shape_dense[-1] if d_shape_dense else 1
     val_flat_d = _flatten_ints(_to_py_data(t_in))
@@ -1253,7 +1268,7 @@ def edit_distance(
     max_b_rank = max(len(hyp_batch), len(tr_batch))
     pad_h = (1,) * (max_b_rank - len(hyp_batch)) + hyp_batch
     pad_t = (1,) * (max_b_rank - len(tr_batch)) + tr_batch
-    out_batch = builtins.tuple(max(dh, dt) for dh, dt in zip(pad_h, pad_t))
+    out_batch = builtins.tuple(max(dh, dt) for dh, dt in zip(pad_h, pad_t, strict=False))
     distances: builtins.list[float] = []
     for b_coord in itertools.product(*(builtins.range(d) for d in out_batch)):
         seq_a = hyp_seqs.get(b_coord, [])
@@ -1280,7 +1295,7 @@ def eig(
     name: str | None = None,
     *args: Tensor | TensorOperand,
     **kwargs: Tensor | TensorOperand,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> Tensor | builtins.tuple[Tensor, ...] | builtins.list[Tensor]:
     """Compute the eigenvalues and eigenvectors of a batch of square matrices.
 
     Args:
@@ -1290,11 +1305,11 @@ def eig(
         **kwargs: Additional keyword operation arguments.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Eigenvalues and eigenvectors.
+        Tensor | tuple[Tensor, ...] | list[Tensor]: Eigenvalues and eigenvectors.
     """
-    del name
+    del name, kwargs
     pos = [a for a in (tensor, *args) if a is not None]
-    return _wrap(_k_ops.eig(*[_to_tensor(a) for a in pos], **kwargs))
+    return _wrap(_k_ops.eig(*[_to_tensor(a) for a in pos]))
 
 
 def eigvals(
@@ -1302,7 +1317,7 @@ def eigvals(
     name: str | None = None,
     *args: Tensor | TensorOperand,
     **kwargs: Tensor | TensorOperand,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> Tensor | builtins.tuple[Tensor, ...] | builtins.list[Tensor]:
     """Compute the eigenvalues of one or more square matrices.
 
     Args:
@@ -1312,7 +1327,7 @@ def eigvals(
         **kwargs: Additional keyword operation arguments.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Eigenvalues `Tensor`.
+        Tensor | tuple[Tensor, ...] | list[Tensor]: Eigenvalues `Tensor`.
     """
     res = eig(tensor, name, *args, **kwargs)
     return res[0] if isinstance(res, builtins.tuple) and res else res
@@ -1379,7 +1394,8 @@ def extract_volume_patches(
     if input is None:
         return None
     t_in = _to_tensor(input)
-    if ksizes is None or strides is None or len(t_in.shape) != 5:
+    in_shape = _int_shape(t_in)
+    if ksizes is None or strides is None or len(in_shape) != 5:
         return _wrap_tensor(t_in)
     k_list = _flatten_ints(_to_py_data(ksizes))
     s_list = _flatten_ints(_to_py_data(strides))
@@ -1389,7 +1405,7 @@ def extract_volume_patches(
     sd = max(1, s_list[1] if len(s_list) >= 4 else s_list[0])
     sh = max(1, s_list[2] if len(s_list) >= 4 else s_list[0])
     sw = max(1, s_list[3] if len(s_list) >= 4 else s_list[0])
-    b_sz, in_d, in_h, in_w, ch = t_in.shape
+    b_sz, in_d, in_h, in_w, ch = in_shape
     cur = t_in
     if padding.upper() == "SAME":
         out_d = math.ceil(in_d / sd)
@@ -1595,11 +1611,12 @@ def histogram_fixed_width_bins(
             b_idx = int((v - low) / span * n_bins)
             bin_indices.append(min(max(0, b_idx), n_bins - 1))
     t_val = _to_tensor(values)
+    val_shape = _int_shape(t_val)
     target_dtype = to_dtype(dtype) if dtype is not None else DType.Int32
-    if not t_val.shape:
+    if not val_shape:
         return Tensor(bin_indices[0] if bin_indices else 0, dtype=target_dtype)
     res = _to_tensor(bin_indices, dtype=target_dtype)
-    return _wrap_tensor(_k_ops.reshape(res, t_val.shape))
+    return _wrap_tensor(_k_ops.reshape(res, val_shape))
 
 
 def histogram_fixed_width(
@@ -1644,7 +1661,7 @@ def make_tensor_proto(
     shape: Sequence[int] | None = None,
     verify_shape: builtins.bool = False,
     allow_broadcast: builtins.bool = False,
-) -> dict[str, TensorOperand] | None:
+) -> dict[str, NestedTensorData | str | builtins.list[int]] | None:
     """Create a `TensorProto`-compatible dictionary from `values`.
 
     Args:
@@ -1655,7 +1672,7 @@ def make_tensor_proto(
         allow_broadcast: Whether scalar values may broadcast to `shape`.
 
     Returns:
-        dict[str, TensorOperand] | None: Dictionary containing `'values'`, `'dtype'`, and `'shape'`,
+        dict[str, NestedTensorData | str | list[int]] | None: Dictionary containing `'values'`, `'dtype'`, and `'shape'`,
             or `None` if `values is None`.
     """
     del verify_shape, allow_broadcast
@@ -1664,8 +1681,8 @@ def make_tensor_proto(
     t = constant(values, dtype=dtype, shape=shape)
     assert t is not None
     return {
-        "values": as_operand(_to_py_data(t)),
-        "dtype": t.dtype.name if t.dtype is not None else "Float32",
+        "values": _to_py_data(t),
+        "dtype": t.dtype.name,
         "shape": builtins.list(t.shape),
     }
 
@@ -1757,9 +1774,10 @@ def one_hot(
     rows = [[on_f if (idx >= 0 and col == idx) else off_f for col in range(d)] for idx in flat_idx]
     target_dtype = to_dtype(dtype) if dtype is not None else DType.Float32
     res_t = _to_tensor(rows, dtype=target_dtype)
-    out_shape = (*t_idx.shape, d)
+    idx_shape = _int_shape(t_idx)
+    out_shape = (*idx_shape, d)
     reshaped = _to_tensor(_k_ops.reshape(res_t, out_shape))
-    if axis != -1 and axis != len(t_idx.shape):
+    if axis != -1 and axis != len(idx_shape):
         rank_out = len(out_shape)
         norm_ax = max(0, min(rank_out - 2, axis if axis >= 0 else rank_out + axis))
         perm = [*range(norm_ax), rank_out - 1, *range(norm_ax, rank_out - 1)]
@@ -1775,7 +1793,7 @@ def pad(
     name: str | None = None,
     *args: Tensor | TensorOperand,
     **kwargs: Tensor | TensorOperand,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> Tensor | builtins.tuple[Tensor, ...] | builtins.list[Tensor]:
     """Pad a tensor according to `paddings`.
 
     Args:
@@ -1788,13 +1806,14 @@ def pad(
         **kwargs: Additional keyword operation arguments.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Padded `Tensor`.
+        Tensor | tuple[Tensor, ...] | list[Tensor]: Padded `Tensor`.
     """
-    del name
+    del name, args, kwargs
     m_str = str(mode).lower()
     if _tracer.is_tracing or not _compiler_config.eager_mode:
-        pos = [a for a in (tensor, paddings, *args) if a is not None]
-        return _wrap(_k_ops.pad(*[_to_tensor(a) for a in pos], mode=m_str, **kwargs))
+        t_first = _to_tensor(tensor if tensor is not None else 0.0)
+        p_second = _to_tensor(paddings if paddings is not None else [[0, 0]])
+        return _wrap(_k_ops.pad(t_first, p_second, mode=m_str))
     t_in = _to_tensor(tensor if tensor is not None else 0.0)
     py_pads = _to_py_data(paddings)
     pad_pairs = (
@@ -1808,7 +1827,7 @@ def pad(
     )
     pad_arg = pad_pairs if pad_pairs else _to_tensor(paddings if paddings is not None else [[0, 0]])
     c_val = constant_values if m_str == "constant" else None
-    return _wrap(_k_ops.pad(t_in, pad_arg, mode=m_str, constant_values=c_val, **kwargs))
+    return _wrap(_k_ops.pad(t_in, pad_arg, mode=m_str, constant_values=c_val))
 
 
 def parallel_stack(
@@ -1865,9 +1884,10 @@ def random_index_shuffle(
         step = next(c for c in (3, 5, 7, 11, 13, 17, 19, 23, 1) if math.gcd(c, modulus) == 1)
         shuffled = [((x * step) + seed_mix) % modulus for x in idx_vals]
     t_in = _to_tensor(index)
-    if not t_in.shape:
+    in_shape = _int_shape(t_in)
+    if not in_shape:
         return Tensor(shuffled[0] if shuffled else 0, dtype=DType.Int32)
-    return _wrap_tensor(_k_ops.reshape(_to_tensor(shuffled, dtype=DType.Int32), t_in.shape))
+    return _wrap_tensor(_k_ops.reshape(_to_tensor(shuffled, dtype=DType.Int32), in_shape))
 
 
 def rank(
@@ -1991,7 +2011,7 @@ def reduce_logsumexp(
     name: str | None = None,
     *args: Tensor | TensorOperand,
     **kwargs: Tensor | TensorOperand,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> Tensor | builtins.tuple[Tensor, ...] | builtins.list[Tensor]:
     """Compute `log(sum(exp(elements across dimensions of a tensor)))`.
 
     Args:
@@ -2003,13 +2023,11 @@ def reduce_logsumexp(
         **kwargs: Additional keyword operation arguments.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Reduced `Tensor`.
+        Tensor | tuple[Tensor, ...] | list[Tensor]: Reduced `Tensor`.
     """
-    del name
-    pos = [a for a in (input_tensor, *args) if a is not None]
-    return _wrap(
-        _k_ops.logsumexp(*[_to_tensor(a) for a in pos], axis=axis, keepdims=keepdims, **kwargs)
-    )
+    del name, kwargs
+    first_in = input_tensor if input_tensor is not None else (args[0] if args else 0.0)
+    return _wrap(_k_ops.logsumexp(_to_tensor(first_in), axis=axis, keepdims=keepdims))
 
 
 def required_space_to_batch_paddings(
@@ -2065,7 +2083,7 @@ def reverse(
     name: str | None = None,
     *args: Tensor | TensorOperand,
     **kwargs: Tensor | TensorOperand,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> Tensor | builtins.tuple[Tensor, ...] | builtins.list[Tensor]:
     """Reverse specific dimensions of a tensor.
 
     Args:
@@ -2076,11 +2094,11 @@ def reverse(
         **kwargs: Additional keyword operation arguments.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Reversed `Tensor`.
+        Tensor | tuple[Tensor, ...] | list[Tensor]: Reversed `Tensor`.
     """
-    del name
+    del name, kwargs
     pos = [a for a in (tensor, axis, *args) if a is not None]
-    return _wrap(_k_ops.reverse(*[_to_tensor(a) for a in pos], **kwargs))
+    return _wrap(_k_ops.reverse(*[_to_tensor(a) for a in pos]))
 
 
 def reverse_sequence(
@@ -2156,7 +2174,7 @@ def saturate_cast(
     }
     if target_dt in int_limits:
         low, high = int_limits[target_dt]
-        t_val = _k_ops.clip(t_val, low, high)
+        t_val = _to_tensor(_k_ops.clip(t_val, low, high))
     return _wrap_tensor(_ops.cast(t_val, target_dt))
 
 
@@ -2189,10 +2207,11 @@ def sequence_mask(
         [(col < length) if is_bool else (1 if col < length else 0) for col in range(m_len)]
         for length in flat_lens
     ]
-    if not t_len.shape:
+    len_shape = _int_shape(t_len)
+    if not len_shape:
         return Tensor(rows[0] if rows else [], dtype=target_dt)
     res_t = _to_tensor(rows, dtype=target_dt)
-    return _wrap_tensor(_k_ops.reshape(res_t, (*t_len.shape, m_len)))
+    return _wrap_tensor(_k_ops.reshape(res_t, (*len_shape, m_len)))
 
 
 def shape_n(
@@ -2219,7 +2238,7 @@ def shape_n(
         if isinstance(input, Sequence) and not isinstance(input, (str, bytes))
         else [input]
     )
-    return [Tensor(builtins.list(_to_tensor(item).shape), dtype=target_dt) for item in items]
+    return [Tensor(builtins.list(_int_shape(_to_tensor(item))), dtype=target_dt) for item in items]
 
 
 def sigmoid(
@@ -2227,7 +2246,7 @@ def sigmoid(
     name: str | None = None,
     *args: Tensor | TensorOperand,
     **kwargs: Tensor | TensorOperand,
-) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+) -> Tensor | builtins.tuple[Tensor, ...] | builtins.list[Tensor]:
     """Compute sigmoid of `x` element-wise (`1 / (1 + exp(-x))`).
 
     Args:
@@ -2237,11 +2256,11 @@ def sigmoid(
         **kwargs: Additional keyword operation arguments.
 
     Returns:
-        Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Sigmoid `Tensor`.
+        Tensor | tuple[Tensor, ...] | list[Tensor]: Sigmoid `Tensor`.
     """
-    del name
+    del name, kwargs
     pos = [a for a in (x, *args) if a is not None]
-    return _wrap(_k_ops.sigmoid(*[_to_tensor(a) for a in pos], **kwargs))
+    return _wrap(_k_ops.sigmoid(*[_to_tensor(a) for a in pos]))
 
 
 def _apply_scatter_1d(
@@ -2270,17 +2289,19 @@ def _apply_scatter_1d(
     base_vals = _flatten_floats(_to_py_data(t_in))
     idx_vals = _flatten_ints(_to_py_data(t_ind))
     upd_vals = _flatten_floats(_to_py_data(updates))
-    in_shape = t_in.shape if t_in.shape else (1,)
-    coord_depth = min(len(in_shape), max(1, t_ind.shape[-1])) if len(t_ind.shape) >= 2 else 1
+    t_in_shape = _int_shape(t_in)
+    t_ind_shape = _int_shape(t_ind)
+    in_shape = t_in_shape if t_in_shape else (1,)
+    coord_depth = min(len(in_shape), max(1, t_ind_shape[-1])) if len(t_ind_shape) >= 2 else 1
     leading_shape = in_shape[:coord_depth]
     slice_shape = in_shape[coord_depth:]
     slice_size = int(math.prod(slice_shape)) if slice_shape else 1
     num_coords = len(idx_vals) // coord_depth
     for k in builtins.range(num_coords):
         coord = idx_vals[k * coord_depth : (k + 1) * coord_depth]
-        if all(0 <= c_j < dim_j for c_j, dim_j in zip(coord, leading_shape)):
+        if all(0 <= c_j < dim_j for c_j, dim_j in zip(coord, leading_shape, strict=False)):
             slice_idx = 0
-            for c_j, dim_j in zip(coord, leading_shape):
+            for c_j, dim_j in zip(coord, leading_shape, strict=False):
                 slice_idx = slice_idx * dim_j + c_j
             base_offset = slice_idx * slice_size
             upd_offset = k * slice_size
@@ -2298,8 +2319,8 @@ def _apply_scatter_1d(
                 else:
                     base_vals[b_pos] = min(base_vals[b_pos], u_val)
     res_t = _to_tensor(base_vals, dtype=t_in.dtype)
-    if t_in.shape:
-        res_t = _k_ops.reshape(res_t, t_in.shape)
+    if t_in_shape:
+        res_t = _to_tensor(_k_ops.reshape(res_t, t_in_shape))
     return _wrap_tensor(res_t)
 
 

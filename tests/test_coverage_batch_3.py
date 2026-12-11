@@ -165,7 +165,11 @@ def test_data_stubs(tmp_path: Path) -> None:
         """Test dataset raising `RuntimeError` after yielding one item."""
 
         def _generator(self) -> Iterator[tf.data.DatasetElement]:
-            """Yield `1` then raise `RuntimeError`."""
+            """Yield `1` then raise `RuntimeError`.
+
+            Yields:
+                tf.data.DatasetElement: Integer `1` before raising.
+            """
             yield 1
             raise RuntimeError("boom")
 
@@ -181,7 +185,11 @@ def test_data_stubs(tmp_path: Path) -> None:
     assert list(ds_map_default) == [1]
 
     def bad_gen() -> Iterator[tf.data.DatasetElement]:
-        """Yield `1` then raise `ValueError`."""
+        """Yield `1` then raise `ValueError`.
+
+        Yields:
+            tf.data.DatasetElement: Integer `1` before raising.
+        """
         yield 1
         raise ValueError("prefetch err")
 
@@ -189,7 +197,11 @@ def test_data_stubs(tmp_path: Path) -> None:
         """Test dataset wrapping `bad_gen`."""
 
         def _generator(self) -> Iterator[tf.data.DatasetElement]:
-            """Return `bad_gen()`."""
+            """Return `bad_gen()`.
+
+            Returns:
+                Iterator[tf.data.DatasetElement]: Failing iterator instance.
+            """
             return bad_gen()
 
     ds_pref_err = BadPrefetchDS().prefetch(2)
@@ -256,7 +268,7 @@ def test_data_stubs(tmp_path: Path) -> None:
     assert list(ds_cache) == [1, 2]
     assert list(ds_cache) == [1, 2]
 
-    ds_cache_file = tf.data.Dataset.from_tensor_slices([1, 2]).cache("test_file")
+    ds_cache_file = tf.data.Dataset.from_tensor_slices([1, 2]).cache(str(tmp_path / "test_file"))
     assert list(ds_cache_file) == [1, 2]
 
     ds_inter = tf.data.Dataset.from_tensor_slices([1]).interleave(

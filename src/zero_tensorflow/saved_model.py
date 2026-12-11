@@ -17,6 +17,10 @@ from zero_tensorflow._typing import (
 )
 from zero_tensorflow.core_tensor import Tensor, Variable
 
+from zero_keras.core_layers import Layer as _KerasLayer
+from zero_keras.export import ExportArchive as _KerasExportArchive
+from zero_keras.tensors import KerasTensor as _KerasTensor
+
 __all__ = [
     "ASSETS_DIRECTORY",
     "ASSETS_KEY",
@@ -52,7 +56,12 @@ __all__ = [
 ]
 
 _SAVED_MODEL_STORE: dict[
-    str, CallableOperandProtocol | TrackableContainerProtocol | TensorOperand
+    str,
+    CallableOperandProtocol
+    | TrackableContainerProtocol
+    | _KerasLayer
+    | _KerasExportArchive
+    | TensorOperand,
 ] = {}
 _FINGERPRINT_STORE: dict[str, experimental.Fingerprint] = {}
 
@@ -89,32 +98,57 @@ def _compute_u64_hash(tag: str, payload: bytes) -> int:
     return int(val)
 
 
+def _flatten_scalar_records(val: TensorOperand) -> list[int | float | bool | str]:
+    """Recursively extract scalar numeric, boolean, and string values from nested list operands.
+
+    Args:
+        val: Scalar or nested list operand to flatten.
+
+    Returns:
+        list[int | float | bool | str]: Flattened list of JSON-serializable scalar records.
+    """
+    if isinstance(val, list):
+        out: list[int | float | bool | str] = []
+        for elem in val:
+            out.extend(_flatten_scalar_records(elem))
+        return out
+    return [val] if isinstance(val, (int, float, bool, str)) else []
+
+
 def save(
-    obj: CallableOperandProtocol | TrackableContainerProtocol | TensorOperand,
+    obj: CallableOperandProtocol
+    | TrackableContainerProtocol
+    | _KerasLayer
+    | _KerasExportArchive
+    | TensorOperand,
     export_dir: str,
     signatures: TensorOperand = None,
     options: SaveOptions | TensorOperand = None,
 ) -> None:
-    """Export a trackable object or callable to `SavedModel` format on disk and in memory.
+    """Export a trackable object, `zero_keras` layer/model, or callable to `SavedModel` format.
 
     Args:
-        obj: Trackable object or callable to export.
+        obj: Trackable object, `tf.keras.Layer`/`Model`, `ExportArchive`, or callable to export.
         export_dir: Directory path in which to write the SavedModel.
         signatures: Optional function signature(s) to export.
         options: Optional `tf.saved_model.SaveOptions` configuration.
     """
     del signatures, options
-    if callable(obj):
+    if callable(obj) and not isinstance(obj, (_KerasLayer, _KerasExportArchive, _KerasTensor)):
         obj()
     _SAVED_MODEL_STORE[export_dir] = obj
 
     var_records: list[int | float | bool | str] = []
-    if isinstance(obj, TrackableContainerProtocol):
+    if isinstance(obj, _KerasLayer):
+        for kv in obj.variables:
+            arr_k = as_operand(kv.numpy())
+            raw_k = arr_k.tolist() if isinstance(arr_k, ArrayLikeProtocol) else arr_k
+            var_records.extend(_flatten_scalar_records(raw_k))
+    elif isinstance(obj, TrackableContainerProtocol):
         for v in obj.variables:
             arr = as_operand(v.numpy()) if isinstance(v, NumpyConvertibleProtocol) else 0.0
-            raw_item = arr.tolist() if isinstance(arr, ArrayLikeProtocol) else 0.0
-            items = raw_item if isinstance(raw_item, list) else [raw_item]
-            var_records.extend(x for x in items if isinstance(x, (int, float, bool, str)))
+            raw_item = arr.tolist() if isinstance(arr, ArrayLikeProtocol) else arr
+            var_records.extend(_flatten_scalar_records(raw_item))
 
     pb_payload = json.dumps(
         {
@@ -188,7 +222,13 @@ def load(
     export_dir: str,
     tags: TensorOperand = None,
     options: LoadOptions | TensorOperand = None,
-) -> CallableOperandProtocol | TrackableContainerProtocol | TensorOperand:
+) -> (
+    CallableOperandProtocol
+    | TrackableContainerProtocol
+    | _KerasLayer
+    | _KerasExportArchive
+    | TensorOperand
+):
     """Load a `SavedModel` from `export_dir`.
 
     Args:

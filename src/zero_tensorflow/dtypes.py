@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+from typing import TypeVar
 
 import zero_tensorflow.core_tensor as _ct
 from zero_tensorflow._typing import DTypeLike, TensorCompatible, TensorOperand
@@ -116,6 +117,9 @@ _DTYPE_SIZES: dict[str, int] = {
 }
 
 
+_EqT = TypeVar("_EqT")
+
+
 class DType(str):
     """TensorFlow data type descriptor supporting compiler and TF type algebra."""
 
@@ -174,7 +178,7 @@ class DType(str):
         obj._enum_id = _enum_id
         return obj
 
-    def __eq__(self, other: str | dt.DType | DType | TensorOperand) -> builtins.bool:
+    def __eq__(self, other: _EqT) -> builtins.bool:
         """Compare equality with another `DType`, compiler `DType`, or string name.
 
         Args:
@@ -183,7 +187,7 @@ class DType(str):
         Returns:
             bool: `True` if `other` represents the same underlying dtype string.
         """
-        return isinstance(other, str) and str.__eq__(self, other)
+        return isinstance(other, str) and super().__eq__(other)
 
     def __hash__(self) -> int:
         """Return the string hash of this `DType`.
@@ -191,7 +195,7 @@ class DType(str):
         Returns:
             int: Hash of the underlying dtype string.
         """
-        return str.__hash__(self)
+        return super().__hash__()
 
     @property
     def name(self) -> str:
@@ -536,7 +540,7 @@ def saturate_cast(
     target_dt = _ct.to_dtype(dtype)
     t_val = _ct._to_tensor(value)
     if target_dt.is_integer or target_dt.is_quantized:
-        t_val = _ops.clip(t_val, float(target_dt.min), float(target_dt.max))
+        t_val = _ct._to_tensor(_ops.clip(t_val, float(target_dt.min), float(target_dt.max)))
     return _ct._wrap_tensor(_ops.cast(t_val, target_dt.value))
 
 

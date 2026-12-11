@@ -14,9 +14,9 @@ from zero_tensorflow._typing import (
 )
 from zero_tensorflow.core_tensor import Tensor
 
-from ml_switcheroo_compiler.core.shape import TensorOrScalar
+from ml_switcheroo_compiler.core.shape import OpValue
 
-_SUMMARY_STEP: int | TensorOperand | None = None
+_SUMMARY_STEP: int | str | Tensor | None = None
 _RECORD_CONDITION: bool | Callable[[], bool] = True
 _DEFAULT_WRITER: SummaryWriter | None = None
 
@@ -167,7 +167,7 @@ def _active_writer() -> SummaryWriter:
     return _DEFAULT_WRITER if _DEFAULT_WRITER is not None else _GLOBAL_MEMORY_WRITER
 
 
-def _resolve_step(step: int | TensorOperand | TensorOrScalar | None) -> int:
+def _resolve_step(step: int | TensorOperand | OpValue | None) -> int:
     """Resolve `step` or `_SUMMARY_STEP` to an integer.
 
     Args:
@@ -176,9 +176,7 @@ def _resolve_step(step: int | TensorOperand | TensorOrScalar | None) -> int:
     Returns:
         int: Resolved integer step (defaults to `0`).
     """
-    candidate: int | TensorOperand | TensorOrScalar | None = (
-        step if step is not None else _SUMMARY_STEP
-    )
+    candidate: int | TensorOperand | OpValue | None = step if step is not None else _SUMMARY_STEP
     if isinstance(candidate, NumpyConvertibleProtocol):
         candidate = candidate.numpy()
     if isinstance(candidate, ArrayLikeProtocol):
@@ -188,7 +186,7 @@ def _resolve_step(step: int | TensorOperand | TensorOrScalar | None) -> int:
     return 0
 
 
-def _summarize_value(data: Tensor | TensorOperand | TensorOrScalar) -> str | float:
+def _summarize_value(data: Tensor | TensorOperand | OpValue) -> str | float:
     """Convert `data` into a scalar `float` or string representation for summary storage.
 
     Args:
@@ -463,16 +461,16 @@ class experimental:
     """Experimental summary step and scope utilities."""
 
     @staticmethod
-    def get_step() -> int | TensorOperand | None:
+    def get_step() -> int | str | Tensor | None:
         """Return the current default summary step for the thread.
 
         Returns:
-            int | TensorOperand | None: Current summary step value or None.
+            int | str | Tensor | None: Current summary step value or None.
         """
         return _SUMMARY_STEP
 
     @staticmethod
-    def set_step(step: int | TensorOperand | None = 0) -> None:
+    def set_step(step: int | str | Tensor | None = 0) -> None:
         """Set the default summary step for the current thread.
 
         Args:

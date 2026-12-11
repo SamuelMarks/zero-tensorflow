@@ -6,12 +6,12 @@ import math
 from collections.abc import Callable, Sequence
 
 from zero_tensorflow._typing import DTypeLike, TensorOperand
-from zero_tensorflow.core_tensor import Tensor, _to_tensor, _wrap_tensor, to_dtype
+from zero_tensorflow.core_tensor import Tensor, _int_shape, _to_tensor, _wrap_tensor, to_dtype
 
 import ml_switcheroo_compiler.core as msc_core
 import ml_switcheroo_compiler.ops as _ops
-from ml_switcheroo_compiler.core.shape import TensorOrScalar
-from ml_switcheroo_compiler.core.tensor import as_tensor_obj
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import ensure_tensor
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from zero_keras import ops as _k_ops
 
@@ -50,18 +50,15 @@ def _ensure_tensor(x: Tensor | TensorOperand) -> msc_core.Tensor:
     Returns:
         msc_core.Tensor: Compiler tensor instance.
     """
-    if isinstance(x, Tensor):
-        return _to_tensor(x)
     if isinstance(x, msc_core.Tensor):
         return x
-    res: msc_core.Tensor = _k_ops.convert_to_tensor(x)
-    return res
+    return _to_tensor(x)
 
 
 def fft(
     input: Tensor | TensorOperand,
-    *args: TensorOrScalar,
-    **kwargs: TensorOrScalar,
+    *args: OpValue,
+    **kwargs: OpValue,
 ) -> Tensor:
     """Compute the 1-dimensional discrete Fourier transform over the innermost dimension.
 
@@ -74,13 +71,13 @@ def fft(
         Tensor: 1D FFT output tensor.
     """
     tensor_in = _ensure_tensor(input)
-    return _wrap_tensor(as_tensor_obj(_ops.fft(tensor_in, *args, **kwargs)))
+    return _wrap_tensor(ensure_tensor(_ops.fft(tensor_in, *args, **kwargs)))
 
 
 def ifft(
     input: Tensor | TensorOperand,
-    *args: TensorOrScalar,
-    **kwargs: TensorOrScalar,
+    *args: OpValue,
+    **kwargs: OpValue,
 ) -> Tensor:
     """Compute the inverse 1-dimensional discrete Fourier transform.
 
@@ -93,7 +90,7 @@ def ifft(
         Tensor: 1D inverse FFT output tensor.
     """
     tensor_in = _ensure_tensor(input)
-    return _wrap_tensor(as_tensor_obj(_ops.ifft(tensor_in, *args, **kwargs)))
+    return _wrap_tensor(ensure_tensor(_ops.ifft(tensor_in, *args, **kwargs)))
 
 
 def rfft(
@@ -119,19 +116,24 @@ def rfft(
     if input_tensor is None:
         return _wrap_tensor(_ops.zeros((1,)))
     t_in = _ensure_tensor(input_tensor)
-    full_fft = as_tensor_obj(_ops.fft(t_in))
+    t_in_shape = _int_shape(t_in)
+    if fft_length is None and len(t_in_shape) >= 1 and not _tracer.is_tracing:
+        rfft_res = _k_ops.rfft(t_in)
+        return _wrap_tensor(_ops.cast(_to_tensor(rfft_res), msc_core.DType.Complex64))
+    full_fft = ensure_tensor(_ops.fft(t_in))
+    full_shape = _int_shape(full_fft)
     n_len: int = (
         int(fft_length[0])
         if isinstance(fft_length, Sequence) and fft_length
         else (
             int(fft_length)
             if isinstance(fft_length, int)
-            else (full_fft.shape[-1] if full_fft.shape else 1)
+            else (full_shape[-1] if full_shape else 1)
         )
     )
     out_bins = n_len // 2 + 1
-    if full_fft.shape and full_fft.shape[-1] >= out_bins:
-        last_axis = len(full_fft.shape) - 1
+    if full_shape and full_shape[-1] >= out_bins:
+        last_axis = len(full_shape) - 1
         return _wrap_tensor(_k_ops.slice(full_fft, last_axis, 0, out_bins, 1))
     return _wrap_tensor(full_fft)
 
@@ -159,21 +161,22 @@ def irfft(
     if input_tensor is None:
         return _wrap_tensor(_ops.zeros((1,)))
     t_in = _ensure_tensor(input_tensor)
-    if fft_length is not None and t_in.shape:
+    t_in_shape = _int_shape(t_in)
+    if fft_length is not None and t_in_shape:
         target_len = (
             int(fft_length[0])
             if isinstance(fft_length, Sequence) and fft_length
             else (int(fft_length) if isinstance(fft_length, int) else 1)
         )
-        cur_len = t_in.shape[-1]
-        last_axis = len(t_in.shape) - 1
+        cur_len = t_in_shape[-1]
+        last_axis = len(t_in_shape) - 1
         if cur_len > target_len:
-            t_in = as_tensor_obj(_k_ops.slice(t_in, last_axis, 0, target_len, 1))
+            t_in = ensure_tensor(_k_ops.slice(t_in, last_axis, 0, target_len, 1))
         elif cur_len < target_len:
-            pad_shape = (*t_in.shape[:-1], target_len - cur_len)
+            pad_shape = (*t_in_shape[:-1], target_len - cur_len)
             pad_zeros = _ops.zeros(pad_shape, dtype=t_in.dtype)
-            t_in = as_tensor_obj(_k_ops.concatenate([t_in, pad_zeros], axis=last_axis))
-    full_ifft = as_tensor_obj(_ops.ifft(t_in))
+            t_in = ensure_tensor(_k_ops.concatenate([t_in, pad_zeros], axis=last_axis))
+    full_ifft = ensure_tensor(_ops.ifft(t_in))
     real_out = _k_ops.real(full_ifft)
     return _wrap_tensor(real_out)
 
@@ -199,13 +202,13 @@ def fft2d(
     if input is None:
         return _wrap_tensor(_ops.zeros((1,)))
     t_in = _ensure_tensor(input)
-    pass1 = as_tensor_obj(_ops.fft(t_in))
+    pass1 = ensure_tensor(_ops.fft(t_in))
     if len(pass1.shape) < 2:
         return _wrap_tensor(pass1)
     ndim = len(pass1.shape)
     perm = [*range(ndim - 2), ndim - 1, ndim - 2]
-    transposed = as_tensor_obj(_k_ops.transpose(pass1, perm))
-    pass2 = as_tensor_obj(_ops.fft(transposed))
+    transposed = ensure_tensor(_k_ops.transpose(pass1, perm))
+    pass2 = ensure_tensor(_ops.fft(transposed))
     return _wrap_tensor(_k_ops.transpose(pass2, perm))
 
 
@@ -226,13 +229,13 @@ def ifft2d(
     if input is None:
         return _wrap_tensor(_ops.zeros((1,)))
     t_in = _ensure_tensor(input)
-    pass1 = as_tensor_obj(_ops.ifft(t_in))
+    pass1 = ensure_tensor(_ops.ifft(t_in))
     if len(pass1.shape) < 2:
         return _wrap_tensor(pass1)
     ndim = len(pass1.shape)
     perm = [*range(ndim - 2), ndim - 1, ndim - 2]
-    transposed = as_tensor_obj(_k_ops.transpose(pass1, perm))
-    pass2 = as_tensor_obj(_ops.ifft(transposed))
+    transposed = ensure_tensor(_k_ops.transpose(pass1, perm))
+    pass2 = ensure_tensor(_ops.ifft(transposed))
     return _wrap_tensor(_k_ops.transpose(pass2, perm))
 
 
@@ -255,14 +258,15 @@ def rfft2d(
     if input_tensor is None:
         return _wrap_tensor(_ops.zeros((1,)))
     f2d = _ensure_tensor(fft2d(input_tensor))
+    f2d_shape = _int_shape(f2d)
     w_len = (
         int(fft_length[-1])
         if isinstance(fft_length, Sequence) and len(fft_length) >= 2
-        else (f2d.shape[-1] if f2d.shape else 1)
+        else (f2d_shape[-1] if f2d_shape else 1)
     )
     out_bins = w_len // 2 + 1
-    if f2d.shape and f2d.shape[-1] >= out_bins:
-        return _wrap_tensor(_k_ops.slice(f2d, len(f2d.shape) - 1, 0, out_bins, 1))
+    if f2d_shape and f2d_shape[-1] >= out_bins:
+        return _wrap_tensor(_k_ops.slice(f2d, len(f2d_shape) - 1, 0, out_bins, 1))
     return _wrap_tensor(f2d)
 
 
@@ -312,8 +316,8 @@ def fft3d(
     ndim = len(t2d.shape)
     perm = [*range(ndim - 3), ndim - 2, ndim - 1, ndim - 3]
     inv_perm = [*range(ndim - 3), ndim - 1, ndim - 3, ndim - 2]
-    transposed = as_tensor_obj(_k_ops.transpose(t2d, perm))
-    pass3 = as_tensor_obj(_ops.fft(transposed))
+    transposed = ensure_tensor(_k_ops.transpose(t2d, perm))
+    pass3 = ensure_tensor(_ops.fft(transposed))
     return _wrap_tensor(_k_ops.transpose(pass3, inv_perm))
 
 
@@ -339,8 +343,8 @@ def ifft3d(
     ndim = len(t2d.shape)
     perm = [*range(ndim - 3), ndim - 2, ndim - 1, ndim - 3]
     inv_perm = [*range(ndim - 3), ndim - 1, ndim - 3, ndim - 2]
-    transposed = as_tensor_obj(_k_ops.transpose(t2d, perm))
-    pass3 = as_tensor_obj(_ops.ifft(transposed))
+    transposed = ensure_tensor(_k_ops.transpose(t2d, perm))
+    pass3 = ensure_tensor(_ops.ifft(transposed))
     return _wrap_tensor(_k_ops.transpose(pass3, inv_perm))
 
 
@@ -363,14 +367,15 @@ def rfft3d(
     if input_tensor is None:
         return _wrap_tensor(_ops.zeros((1,)))
     f3d = _ensure_tensor(fft3d(input_tensor))
+    f3d_shape = _int_shape(f3d)
     w_len = (
         int(fft_length[-1])
         if isinstance(fft_length, Sequence) and len(fft_length) >= 3
-        else (f3d.shape[-1] if f3d.shape else 1)
+        else (f3d_shape[-1] if f3d_shape else 1)
     )
     out_bins = w_len // 2 + 1
-    if f3d.shape and f3d.shape[-1] >= out_bins:
-        return _wrap_tensor(_k_ops.slice(f3d, len(f3d.shape) - 1, 0, out_bins, 1))
+    if f3d_shape and f3d_shape[-1] >= out_bins:
+        return _wrap_tensor(_k_ops.slice(f3d, len(f3d_shape) - 1, 0, out_bins, 1))
     return _wrap_tensor(f3d)
 
 
@@ -444,7 +449,8 @@ def idct(
     if input is None:
         raise ValueError("input must not be None.")
     t_in = _ensure_tensor(input)
-    n_bins = t_in.shape[-1] if t_in.shape else 1
+    t_in_shape = _int_shape(t_in)
+    n_bins = t_in_shape[-1] if t_in_shape else 1
     scale = 1.0 / math.sqrt(2.0 * float(n_bins))
     basis_rows: list[list[float]] = []
     for k in range(n_bins):
@@ -455,7 +461,7 @@ def idct(
         ]
         basis_rows.append(row)
     basis_tensor = _to_tensor(basis_rows, dtype=t_in.dtype)
-    return _wrap_tensor(as_tensor_obj(_ops.matmul(t_in, basis_tensor)))
+    return _wrap_tensor(ensure_tensor(_ops.matmul(t_in, basis_tensor)))
 
 
 def frame(
@@ -490,32 +496,34 @@ def frame(
         return _wrap_tensor(t_sig)
     norm_axis = axis if axis >= 0 else ndim + axis
     perm_to_last = [i for i in range(ndim) if i != norm_axis] + [norm_axis]
-    work = as_tensor_obj(_k_ops.transpose(t_sig, perm_to_last)) if norm_axis != ndim - 1 else t_sig
+    work = ensure_tensor(_k_ops.transpose(t_sig, perm_to_last)) if norm_axis != ndim - 1 else t_sig
 
-    n_samples = work.shape[-1]
+    work_shape = _int_shape(work)
+    n_samples = work_shape[-1]
     flen = max(1, int(frame_length))
     fstep = max(1, int(frame_step))
     if pad_end:
         num_frames = max(0, (n_samples + fstep - 1) // fstep)
         req_len = max(n_samples, (num_frames - 1) * fstep + flen) if num_frames > 0 else 0
         if req_len > n_samples:
-            pad_shape = (*work.shape[:-1], req_len - n_samples)
+            pad_shape = [*work_shape[:-1], req_len - n_samples]
             pad_t = _k_ops.full(pad_shape, pad_value, dtype=work.dtype.value)
-            work = as_tensor_obj(_k_ops.concatenate([work, as_tensor_obj(pad_t)], axis=-1))
+            work = ensure_tensor(_k_ops.concatenate([work, ensure_tensor(pad_t)], axis=-1))
+            work_shape = _int_shape(work)
     else:
         num_frames = max(0, (n_samples - flen) // fstep + 1) if n_samples >= flen else 0
 
     frames_list: list[msc_core.Tensor] = []
-    last_ax = len(work.shape) - 1
+    last_ax = len(work_shape) - 1
     for f_i in range(num_frames):
         start = f_i * fstep
-        sl = as_tensor_obj(_k_ops.slice(work, last_ax, start, start + flen, 1))
-        frames_list.append(as_tensor_obj(_k_ops.expand_dims(sl, axis=-2)))
+        sl = ensure_tensor(_k_ops.slice(work, last_ax, start, start + flen, 1))
+        frames_list.append(ensure_tensor(_k_ops.expand_dims(sl, axis=-2)))
 
     framed = (
-        as_tensor_obj(_k_ops.concatenate(frames_list, axis=-2))
+        ensure_tensor(_k_ops.concatenate(frames_list, axis=-2))
         if frames_list
-        else _ops.zeros((*work.shape[:-1], 0, flen), dtype=work.dtype)
+        else _ops.zeros((*work_shape[:-1], 0, flen), dtype=work.dtype)
     )
     if norm_axis != ndim - 1:
         # Move the two trailing axes (num_frames, flen) back to norm_axis
@@ -523,7 +531,7 @@ def frame(
         prefix = list(range(norm_axis))
         suffix = list(range(norm_axis, ndim - 1))
         inv_perm = [*prefix, rank_out - 2, rank_out - 1, *suffix]
-        framed = as_tensor_obj(_k_ops.transpose(framed, inv_perm))
+        framed = ensure_tensor(_k_ops.transpose(framed, inv_perm))
     return _wrap_tensor(framed)
 
 
@@ -583,7 +591,8 @@ def inverse_mdct(
     if len(t_in.shape) < 2:
         return _wrap_tensor(t_in)
     inv_frames = _ensure_tensor(idct(t_in))
-    out_shape = (*inv_frames.shape[:-2], inv_frames.shape[-2] * inv_frames.shape[-1])
+    inv_shape = _int_shape(inv_frames)
+    out_shape = [*inv_shape[:-2], inv_shape[-2] * inv_shape[-1]]
     return _wrap_tensor(_k_ops.reshape(inv_frames, out_shape))
 
 
@@ -632,7 +641,7 @@ def stft(
     if window_fn is not None:
         _ = window_fn(eff_frame_len)
     tensor_in = _ensure_tensor(signals)
-    return _wrap_tensor(as_tensor_obj(_ops.stft(tensor_in, eff_fft_len, eff_overlap)))
+    return _wrap_tensor(ensure_tensor(_ops.stft(tensor_in, eff_fft_len, eff_overlap)))
 
 
 def inverse_stft(
@@ -678,7 +687,7 @@ def inverse_stft(
     if window_fn is not None:
         _ = window_fn(eff_frame_len)
     tensor_in = _ensure_tensor(stfts)
-    return _wrap_tensor(as_tensor_obj(_ops.istft(tensor_in, eff_fft_len, eff_overlap)))
+    return _wrap_tensor(ensure_tensor(_ops.istft(tensor_in, eff_fft_len, eff_overlap)))
 
 
 def mfccs_from_log_mel_spectrograms(
@@ -701,9 +710,10 @@ def mfccs_from_log_mel_spectrograms(
     if log_mel_spectrograms is None:
         raise ValueError("log_mel_spectrograms must not be None.")
     t_in = _ensure_tensor(log_mel_spectrograms)
-    if not t_in.shape:
+    t_in_shape = _int_shape(t_in)
+    if not t_in_shape:
         raise ValueError("log_mel_spectrograms must have rank >= 1.")
-    n_bins = t_in.shape[-1]
+    n_bins = t_in_shape[-1]
     scale = 1.0 / math.sqrt(2.0 * float(n_bins))
     basis_rows: list[list[float]] = []
     for n in range(n_bins):
@@ -713,7 +723,7 @@ def mfccs_from_log_mel_spectrograms(
             row.append(val)
         basis_rows.append(row)
     basis_tensor = _to_tensor(basis_rows, dtype=t_in.dtype)
-    return _wrap_tensor(as_tensor_obj(_ops.matmul(t_in, basis_tensor)))
+    return _wrap_tensor(ensure_tensor(_ops.matmul(t_in, basis_tensor)))
 
 
 def hann_window(

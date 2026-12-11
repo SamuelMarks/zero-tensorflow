@@ -54,7 +54,7 @@ def test_autograph() -> None:
     assert experimental.Feature.LISTS.value == "LISTS"
     assert experimental.Feature.NAME_SCOPES.value == "NAME_SCOPES"
 
-    dec: Callable[[Callable[[int], int]], Callable[[int], int]] = experimental.do_not_convert()  # type: ignore[assignment]
+    dec: Callable[[Callable[[int], int]], Callable[[int], int]] = experimental.do_not_convert()
     assert callable(dec)
 
     def _no_conv_fn(a: int) -> int:

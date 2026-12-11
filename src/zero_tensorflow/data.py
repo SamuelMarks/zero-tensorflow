@@ -15,6 +15,7 @@ import zlib
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from collections.abc import Iterator as PyIterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import TypeAlias
 
 from zero_tensorflow._typing import (
     DTypeLike,
@@ -23,8 +24,6 @@ from zero_tensorflow._typing import (
     as_operand,
 )
 from zero_tensorflow.io import decode_tfrecord_frames, encode_tfrecord_frame
-
-from typing_extensions import TypeAlias
 
 __all__ = [
     "AUTOTUNE",
@@ -217,7 +216,7 @@ class DatasetSpec:
         if isinstance(spec_or_value, Dataset):
             return True
         if isinstance(spec_or_value, DatasetSpec):
-            return (
+            return bool(
                 self._element_spec is None
                 or spec_or_value._element_spec is None
                 or self._element_spec == spec_or_value._element_spec
@@ -288,7 +287,7 @@ class IteratorSpec:
         if isinstance(spec_or_value, Iterator):
             return True
         if isinstance(spec_or_value, IteratorSpec):
-            return (
+            return bool(
                 self._element_spec is None
                 or spec_or_value._element_spec is None
                 or self._element_spec == spec_or_value._element_spec
@@ -1328,7 +1327,7 @@ class ZipDataset(Dataset):
         Yields:
             DatasetElement: Zipped element list.
         """
-        for items in zip(*self._datasets):
+        for items in zip(*self._datasets, strict=False):
             yield [i for i in items if not isinstance(i, Dataset)]
 
 
@@ -2646,7 +2645,7 @@ class experimental:
                 return ds
             states: dict[int, DatasetElement] = {}
             for elem in ds:
-                k = key_func(elem)
+                k = int(key_func(elem))
                 if k not in states:
                     states[k] = reducer.init_func(k) if reducer.init_func is not None else 0
                 states[k] = (
@@ -2665,7 +2664,7 @@ class experimental:
     @staticmethod
     def group_by_window(
         key_func: Callable[[DatasetElement], int] | TensorOperand = None,
-        reduce_func: Callable[[int, Dataset], Dataset] | TensorOperand = None,
+        reduce_func: Callable[[int, Dataset], Dataset | None] | TensorOperand = None,
         window_size: int | TensorOperand = 1,
         *args: TensorOperand,
         **kwargs: TensorOperand,
@@ -2699,13 +2698,17 @@ class experimental:
             buckets: dict[int, list[DatasetElement]] = {}
             out: list[DatasetElement] = []
             for elem in ds:
-                k = key_func(elem)
+                k = int(key_func(elem))
                 buckets.setdefault(k, []).append(elem)
                 if len(buckets[k]) >= win_sz:
                     win_ds = TensorSliceDataset(buckets.pop(k))
-                    out.extend(reduce_func(k, win_ds))
+                    red_out = reduce_func(k, win_ds)
+                    if isinstance(red_out, Dataset):
+                        out.extend(red_out)
             for k, rem in buckets.items():
-                out.extend(reduce_func(k, TensorSliceDataset(rem)))
+                red_rem = reduce_func(k, TensorSliceDataset(rem))
+                if isinstance(red_rem, Dataset):
+                    out.extend(red_rem)
             return TensorSliceDataset(out)
 
         return _transform

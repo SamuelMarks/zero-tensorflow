@@ -10,7 +10,7 @@ import operator
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from types import TracebackType
-from typing import Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, ParamSpec, TypeVar, overload
 
 from zero_tensorflow._typing import (
     ArrayLikeProtocol,
@@ -18,6 +18,7 @@ from zero_tensorflow._typing import (
     TensorOperand,
     TensorSpecProtocol,
     as_operand,
+    runtime_type_name,
 )
 from zero_tensorflow.core_tensor import (
     Tensor,
@@ -30,12 +31,11 @@ from zero_tensorflow.core_tensor import (
 from zero_tensorflow.spec_types import Graph, TensorSpec
 
 import ml_switcheroo_compiler.ops as _ops
-from ml_switcheroo_compiler.interpreter.evaluator import EvalValue, evaluate_graph
+from ml_switcheroo_compiler.interpreter.evaluator import InterpreterValue, evaluate_graph
 from ml_switcheroo_compiler.tracing import ProxyTensor, TracerTape
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from ml_switcheroo_compiler.transforms.autodiff import grad as _symbolic_grad
 from ml_switcheroo_ir import LogicalGraph, LogicalNode
-from typing_extensions import ParamSpec
 from zero_keras import ops as _k_ops
 
 _P = ParamSpec("_P")
@@ -116,7 +116,7 @@ def _signature_key_for_arg(
         raw_shape = tuple(arg.shape)
         shape_key_spec = (None,) * len(raw_shape) if reduce_retracing else raw_shape
         return f"Tensor({shape_key_spec},{to_dtype(arg.dtype)})"
-    return f"{type(arg).__name__}:{arg!r}"
+    return f"{runtime_type_name(arg)}:{arg!r}"
 
 
 def _build_cache_key(
@@ -299,17 +299,18 @@ class _PolymorphicFunction(Generic[_P, _R]):
                 f"Expected {len(self.input_signature)} arguments for input_signature, "
                 f"got {len(args)}."
             )
-        for arg, spec in zip(args, self.input_signature):
+        for arg, spec in zip(args, self.input_signature, strict=False):
             spec_shape = builtins.tuple(spec.shape)
             spec_dtype = to_dtype(spec.dtype)
             if isinstance(arg, Tensor):
                 if len(arg.shape) != len(spec_shape) or any(
-                    sd is not None and sd != ad for sd, ad in zip(spec_shape, arg.shape)
+                    sd is not None and sd != ad
+                    for sd, ad in zip(spec_shape, arg.shape, strict=False)
                 ):
                     raise ValueError(
                         f"Incompatible argument shape {arg.shape} for spec shape {spec_shape}."
                     )
-                if arg.dtype is not None and to_dtype(arg.dtype) != spec_dtype:
+                if to_dtype(arg.dtype) != spec_dtype:
                     raise TypeError(
                         f"Incompatible argument dtype {arg.dtype} for spec dtype {spec_dtype}."
                     )
@@ -364,6 +365,75 @@ class _PolymorphicFunction(Generic[_P, _R]):
         return concrete(*args, **kwargs)
 
 
+if TYPE_CHECKING:
+
+    @overload
+    def function(
+        func: Callable[_P, _R],
+        input_signature: Sequence[TensorSpecProtocol] | None = None,
+        autograph: builtins.bool = True,
+        jit_compile: builtins.bool | None = None,
+        reduce_retracing: builtins.bool = False,
+        experimental_implements: str | None = None,
+        experimental_autograph_options: TensorOperand = None,
+        experimental_attributes: Mapping[str, TensorOperand] | None = None,
+        experimental_relax_shapes: builtins.bool = False,
+        experimental_compile: builtins.bool | None = None,
+        experimental_follow_type_hints: builtins.bool | None = None,
+    ) -> _PolymorphicFunction[_P, _R]:
+        """Overload for direct function compilation.
+
+        Args:
+            func: Python callable to compile into a polymorphic graph function.
+            input_signature: Optional fixed sequence of `TensorSpec` input signatures.
+            autograph: Whether AutoGraph control-flow conversion is enabled.
+            jit_compile: Optional XLA JIT compilation flag.
+            reduce_retracing: Whether to generalize shapes to reduce retracing.
+            experimental_implements: Optional interface identifier implemented by `func`.
+            experimental_autograph_options: Optional tuple of AutoGraph `Feature` flags.
+            experimental_attributes: Optional mapping of function attributes.
+            experimental_relax_shapes: Deprecated shape-relaxation flag.
+            experimental_compile: Deprecated alias for `jit_compile`.
+            experimental_follow_type_hints: Whether to use Python type hints to optimize tracing.
+
+        Returns:
+            _PolymorphicFunction[_P, _R]: Compiled polymorphic function wrapper.
+        """
+
+    @overload
+    def function(
+        func: None = None,
+        input_signature: Sequence[TensorSpecProtocol] | None = None,
+        autograph: builtins.bool = True,
+        jit_compile: builtins.bool | None = None,
+        reduce_retracing: builtins.bool = False,
+        experimental_implements: str | None = None,
+        experimental_autograph_options: TensorOperand = None,
+        experimental_attributes: Mapping[str, TensorOperand] | None = None,
+        experimental_relax_shapes: builtins.bool = False,
+        experimental_compile: builtins.bool | None = None,
+        experimental_follow_type_hints: builtins.bool | None = None,
+    ) -> Callable[[Callable[_P, _R]], _PolymorphicFunction[_P, _R]]:
+        """Overload for parameterized decorator compilation.
+
+        Args:
+            func: `None` when invoked as a decorator factory `@tf.function(...)`.
+            input_signature: Optional fixed sequence of `TensorSpec` input signatures.
+            autograph: Whether AutoGraph control-flow conversion is enabled.
+            jit_compile: Optional XLA JIT compilation flag.
+            reduce_retracing: Whether to generalize shapes to reduce retracing.
+            experimental_implements: Optional interface identifier implemented by the target callable.
+            experimental_autograph_options: Optional tuple of AutoGraph `Feature` flags.
+            experimental_attributes: Optional mapping of function attributes.
+            experimental_relax_shapes: Deprecated shape-relaxation flag.
+            experimental_compile: Deprecated alias for `jit_compile`.
+            experimental_follow_type_hints: Whether to use Python type hints to optimize tracing.
+
+        Returns:
+            Callable[[Callable[_P, _R]], _PolymorphicFunction[_P, _R]]: Decorator producing a `_PolymorphicFunction`.
+        """
+
+
 def function(
     func: Callable[_P, _R] | None = None,
     input_signature: Sequence[TensorSpecProtocol] | None = None,
@@ -376,7 +446,7 @@ def function(
     experimental_relax_shapes: builtins.bool = False,
     experimental_compile: builtins.bool | None = None,
     experimental_follow_type_hints: builtins.bool | None = None,
-) -> _PolymorphicFunction[_P, _R]:
+) -> _PolymorphicFunction[_P, _R] | Callable[[Callable[_P, _R]], _PolymorphicFunction[_P, _R]]:
     """Compile a Python function into a callable TensorFlow graph.
 
     Args:
@@ -422,7 +492,7 @@ def function(
                 reduce_retracing=reduce_retracing,
             )
 
-        return _decorator  # type: ignore[return-value]
+        return _decorator
 
     return _PolymorphicFunction(
         func,
@@ -466,7 +536,7 @@ def _zero_like_source(source: Tensor) -> Tensor:
     prev_tracing = _tracer.is_tracing
     _tracer.is_tracing = False
     try:
-        dt = source.dtype.as_compiler_dtype if source.dtype is not None else None
+        dt = source.dtype.as_compiler_dtype
         shape = source.shape
         return _wrap_tensor(_ops.zeros(shape, dtype=dt))
     finally:
@@ -485,14 +555,14 @@ def _ones_like_source(source: Tensor) -> Tensor:
     prev_tracing = _tracer.is_tracing
     _tracer.is_tracing = False
     try:
-        dt = source.dtype.as_compiler_dtype if source.dtype is not None else None
+        dt = source.dtype.as_compiler_dtype
         return _wrap_tensor(_ops.ones(source.shape, dtype=dt))
     finally:
         _tracer.is_tracing = prev_tracing
 
 
 def _materialize_evaluated_grad(
-    val: EvalValue | TensorOperand,
+    val: InterpreterValue | TensorOperand,
     source: Tensor,
 ) -> Tensor:
     """Convert an evaluated gradient result into a `Tensor` matching `source.dtype`.
@@ -710,6 +780,7 @@ def _compute_single_grad(
                 rec.in_tensors,
                 rec.in_node_ids,
                 cg_items,
+                strict=False,
             ):
                 cg_tensor = _materialize_evaluated_grad(as_operand(cg_val), inp_t)
                 if inp_nid == wrt_id:
@@ -726,7 +797,7 @@ def _compute_single_grad(
                     )
                     assert contrib is not None
                     custom_parts.append(contrib)
-            for var_obj, var_grad_val in zip(rec.variables, var_items):
+            for var_obj, var_grad_val in zip(rec.variables, var_items, strict=False):
                 if var_obj is source:
                     custom_parts.append(
                         _materialize_evaluated_grad(as_operand(var_grad_val), var_obj)
@@ -1358,7 +1429,7 @@ def _zero_hessian_for_source(source: Tensor) -> Tensor:
     prev_tracing = _tracer.is_tracing
     _tracer.is_tracing = False
     try:
-        dt = source.dtype.as_compiler_dtype if source.dtype is not None else None
+        dt = source.dtype.as_compiler_dtype
         return _wrap_tensor(_ops.zeros(source.shape + source.shape, dtype=dt))
     finally:
         _tracer.is_tracing = prev_tracing

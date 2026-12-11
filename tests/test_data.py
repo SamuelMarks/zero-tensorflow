@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 
 from zero_tensorflow import data
 
@@ -173,13 +174,17 @@ def test_dataset_prefetch() -> None:
         next(it)
 
 
-def test_dataset_cache() -> None:
-    """Execute `test_dataset_cache`."""
+def test_dataset_cache(tmp_path: Path) -> None:
+    """Verify in-memory and file-backed `Dataset.cache` behavior.
+
+    Args:
+        tmp_path: Temporary directory path fixture.
+    """
     ds1 = data.Dataset.from_tensor_slices([1, 2, 3])
     ds_cache = ds1.cache()
     assert list(ds_cache) == [1, 2, 3]
     assert list(ds_cache) == [1, 2, 3]
-    ds_cache_file = ds1.cache("dummy_file")
+    ds_cache_file = ds1.cache(str(tmp_path / "dummy_file"))
     assert list(ds_cache_file) == [1, 2, 3]
     assert list(ds_cache_file) == [1, 2, 3]
 

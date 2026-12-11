@@ -9,12 +9,13 @@ import time
 from collections.abc import Sequence
 
 from zero_tensorflow._typing import DTypeLike, ShapeLike, TensorOperand
-from zero_tensorflow.core_tensor import Tensor, Variable, _to_tensor, _wrap_tensor
+from zero_tensorflow.core_tensor import Tensor, Variable, _to_tensor, _wrap_tensor, to_dtype
 from zero_tensorflow.dtypes import DType
 
 import ml_switcheroo_compiler.core as msc_core
 import ml_switcheroo_compiler.ops as msc_ops
 import zero_keras.random as zk_random
+from zero_keras.utils import set_random_seed as _zk_set_random_seed
 
 __all__ = [
     "Generator",
@@ -43,6 +44,18 @@ __all__ = [
 ]
 
 
+def _zk_dtype(dtype: DTypeLike) -> str | None:
+    """Normalize a TensorFlow `DTypeLike` value into a `zero_keras` dtype string or `None`.
+
+    Args:
+        dtype: Candidate TensorFlow `DTypeLike`.
+
+    Returns:
+        str | None: Normalized dtype name or `None`.
+    """
+    return to_dtype(dtype).value if dtype is not None else None
+
+
 def _extract_seed(seed: int | Sequence[int] | None) -> int | None:
     """Extract an integer seed from a scalar or 2-element seed sequence.
 
@@ -64,12 +77,13 @@ def _extract_seed(seed: int | Sequence[int] | None) -> int | None:
 
 
 def set_seed(seed: int) -> None:
-    """Set the global random seed.
+    """Set the global random seed across Python, `zero_keras`, and compiler PRNGs.
 
     Args:
         seed: The integer seed.
     """
     _pyrandom.seed(seed)
+    _zk_set_random_seed(seed)
 
 
 class Generator:
@@ -205,10 +219,9 @@ class Generator:
             Tensor: A tensor of the specified shape filled with uniform values.
         """
         del name
-        res: msc_core.Tensor = zk_random.uniform(
-            shape, minval, maxval, dtype, seed=self._next_seed()
+        return _wrap_tensor(
+            zk_random.uniform(shape, minval, maxval, _zk_dtype(dtype), seed=self._next_seed())
         )
-        return _wrap_tensor(res)
 
     stateful_uniform = uniform
 
@@ -233,8 +246,9 @@ class Generator:
             Tensor: A tensor of the specified shape filled with normal values.
         """
         del name
-        res: msc_core.Tensor = zk_random.normal(shape, mean, stddev, dtype, seed=self._next_seed())
-        return _wrap_tensor(res)
+        return _wrap_tensor(
+            zk_random.normal(shape, mean, stddev, _zk_dtype(dtype), seed=self._next_seed())
+        )
 
     def truncated_normal(
         self,
@@ -257,10 +271,11 @@ class Generator:
             Tensor: Sampled truncated normal tensor.
         """
         del name
-        res: msc_core.Tensor = zk_random.truncated_normal(
-            shape, mean, stddev, dtype, seed=self._next_seed()
+        return _wrap_tensor(
+            zk_random.truncated_normal(
+                shape, mean, stddev, _zk_dtype(dtype), seed=self._next_seed()
+            )
         )
-        return _wrap_tensor(res)
 
     def binomial(
         self,
@@ -283,10 +298,15 @@ class Generator:
             Tensor: Sampled binomial tensor.
         """
         del name
-        res: msc_core.Tensor = zk_random.binomial(
-            shape, counts, probs, dtype, seed=self._next_seed()
+        return _wrap_tensor(
+            zk_random.binomial(
+                shape,
+                _to_tensor(counts),
+                _to_tensor(probs),
+                _zk_dtype(dtype),
+                seed=self._next_seed(),
+            )
         )
-        return _wrap_tensor(res)
 
 
 def stateless_uniform(
@@ -311,8 +331,9 @@ def stateless_uniform(
         Tensor: A tensor of the specified shape.
     """
     del name
-    res: msc_core.Tensor = zk_random.uniform(shape, minval, maxval, dtype, seed=_extract_seed(seed))
-    return _wrap_tensor(res)
+    return _wrap_tensor(
+        zk_random.uniform(shape, minval, maxval, _zk_dtype(dtype), seed=_extract_seed(seed))
+    )
 
 
 def stateless_normal(
@@ -337,8 +358,9 @@ def stateless_normal(
         Tensor: A tensor of the specified shape.
     """
     del name
-    res: msc_core.Tensor = zk_random.normal(shape, mean, stddev, dtype, seed=_extract_seed(seed))
-    return _wrap_tensor(res)
+    return _wrap_tensor(
+        zk_random.normal(shape, mean, stddev, _zk_dtype(dtype), seed=_extract_seed(seed))
+    )
 
 
 def stateless_truncated_normal(
@@ -363,10 +385,9 @@ def stateless_truncated_normal(
         Tensor: Sampled truncated normal tensor.
     """
     del name
-    res: msc_core.Tensor = zk_random.truncated_normal(
-        shape, mean, stddev, dtype, seed=_extract_seed(seed)
+    return _wrap_tensor(
+        zk_random.truncated_normal(shape, mean, stddev, _zk_dtype(dtype), seed=_extract_seed(seed))
     )
-    return _wrap_tensor(res)
 
 
 def _apply_gamma_beta(
@@ -410,7 +431,7 @@ def gamma(
         Tensor: A tensor of the specified shape.
     """
     del name
-    res: msc_core.Tensor = zk_random.gamma(shape, alpha, dtype, seed)
+    res = _to_tensor(zk_random.gamma(shape, _to_tensor(alpha), _zk_dtype(dtype), seed))
     return _wrap_tensor(_apply_gamma_beta(res, beta))
 
 
@@ -509,8 +530,9 @@ def categorical(
         Tensor: 2-D Tensor of sampled class indices.
     """
     del name
-    res: msc_core.Tensor = zk_random.categorical(_to_tensor(logits), num_samples, dtype, seed=seed)
-    return _wrap_tensor(res)
+    return _wrap_tensor(
+        zk_random.categorical(_to_tensor(logits), num_samples, _zk_dtype(dtype), seed=seed)
+    )
 
 
 def uniform(
@@ -535,8 +557,7 @@ def uniform(
         Tensor: A tensor of the specified shape.
     """
     del name
-    res: msc_core.Tensor = zk_random.uniform(shape, minval, maxval, dtype, seed)
-    return _wrap_tensor(res)
+    return _wrap_tensor(zk_random.uniform(shape, minval, maxval, _zk_dtype(dtype), seed))
 
 
 def normal(
@@ -561,8 +582,7 @@ def normal(
         Tensor: A tensor of the specified shape.
     """
     del name
-    res: msc_core.Tensor = zk_random.normal(shape, mean, stddev, dtype, seed)
-    return _wrap_tensor(res)
+    return _wrap_tensor(zk_random.normal(shape, mean, stddev, _zk_dtype(dtype), seed))
 
 
 def all_candidate_sampler(
@@ -582,8 +602,7 @@ def all_candidate_sampler(
     num_sampled = int(num_sampled_raw) if isinstance(num_sampled_raw, int) else 1
     seed_raw = kwargs.get("seed")
     seed_val = int(seed_raw) if isinstance(seed_raw, int) else None
-    res: msc_core.Tensor = zk_random.uniform([num_sampled], 0, 1, seed=seed_val)
-    return _wrap_tensor(res)
+    return _wrap_tensor(zk_random.uniform([num_sampled], 0, 1, seed=seed_val))
 
 
 def create_rng_state(
@@ -665,9 +684,7 @@ def shuffle(
         Tensor: Shuffled tensor or sequence.
     """
     del name
-    val_in = _to_tensor(value) if isinstance(value, Tensor) else value
-    res: msc_core.Tensor = zk_random.shuffle(val_in, seed=seed)
-    return _wrap_tensor(res)
+    return _wrap_tensor(zk_random.shuffle(_to_tensor(value), seed=seed))
 
 
 def split(
@@ -712,10 +729,15 @@ def stateless_binomial(
         Tensor: Sampled binomial tensor.
     """
     del name
-    res: msc_core.Tensor = zk_random.binomial(
-        shape, counts, probs, output_dtype, seed=_extract_seed(seed)
+    return _wrap_tensor(
+        zk_random.binomial(
+            shape,
+            _to_tensor(counts),
+            _to_tensor(probs),
+            _zk_dtype(output_dtype),
+            seed=_extract_seed(seed),
+        )
     )
-    return _wrap_tensor(res)
 
 
 def stateless_categorical(
@@ -738,11 +760,10 @@ def stateless_categorical(
         Tensor: Sampled categorical indices tensor.
     """
     del name
-    logits_in = _to_tensor(logits) if logits is not None else [[1.0]]
-    res: msc_core.Tensor = zk_random.categorical(
-        logits_in, num_samples, dtype, seed=_extract_seed(seed)
+    logits_in = _to_tensor(logits) if logits is not None else _to_tensor([[1.0]])
+    return _wrap_tensor(
+        zk_random.categorical(logits_in, num_samples, _zk_dtype(dtype), seed=_extract_seed(seed))
     )
-    return _wrap_tensor(res)
 
 
 def stateless_gamma(
@@ -767,7 +788,9 @@ def stateless_gamma(
         Tensor: Sampled gamma tensor.
     """
     del name
-    res: msc_core.Tensor = zk_random.gamma(shape, alpha, dtype, seed=_extract_seed(seed))
+    res = _to_tensor(
+        zk_random.gamma(shape, _to_tensor(alpha), _zk_dtype(dtype), seed=_extract_seed(seed))
+    )
     return _wrap_tensor(_apply_gamma_beta(res, beta))
 
 
@@ -815,5 +838,4 @@ def truncated_normal(
         Tensor: Sampled truncated normal tensor.
     """
     del name
-    res: msc_core.Tensor = zk_random.truncated_normal(shape, mean, stddev, dtype, seed)
-    return _wrap_tensor(res)
+    return _wrap_tensor(zk_random.truncated_normal(shape, mean, stddev, _zk_dtype(dtype), seed))

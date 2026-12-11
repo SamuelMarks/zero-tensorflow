@@ -165,9 +165,9 @@ def test_image_rgb_to_yiq() -> None:
 
 def test_image_stubs() -> None:
     """Verify `extract_patches`, `resize_with_crop_or_pad`, `crop_to_bounding_box`, and random augmentations."""
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError):
         image.non_max_suppression_padded()
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(ValueError):
         image.extract_patches()
 
     src_patch_img = tf.reshape(tf.cast(tf.range(0, 16, 1), tf.float32), (1, 4, 4, 1))

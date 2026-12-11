@@ -138,7 +138,7 @@ class _BaseHashTable:
             default_cand if isinstance(default_cand, (int, float, bool, str, bytes)) else -1
         )
         if args and isinstance(args[0], KeyValueTensorInitializer):
-            for k, v in zip(args[0].keys, args[0].values):
+            for k, v in zip(args[0].keys, args[0].values, strict=False):
                 self._table[k] = v
 
     def insert(self, keys: TensorOperand, values: TensorOperand, name: str | None = None) -> None:
@@ -150,7 +150,7 @@ class _BaseHashTable:
             name: Optional operation name.
         """
         del name
-        for k, v in zip(_to_flat_keys(keys), _to_flat_keys(values)):
+        for k, v in zip(_to_flat_keys(keys), _to_flat_keys(values), strict=False):
             self._table[k] = v
 
     def remove(self, keys: TensorOperand, name: str | None = None) -> None:

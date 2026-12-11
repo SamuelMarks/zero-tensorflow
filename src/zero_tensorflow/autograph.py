@@ -7,14 +7,13 @@ import enum
 import inspect
 import textwrap
 from collections.abc import Callable, Sequence
-from typing import Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, ParamSpec, TypeVar, overload
 
 from zero_tensorflow._typing import TensorOperand
 
 from ml_switcheroo_compiler.backends.ast_to_ir import parse_ast_to_ir
-from ml_switcheroo_compiler.ir.core import IRGraph
 from ml_switcheroo_compiler.tracing.autograph import set_loop_options
-from typing_extensions import ParamSpec
+from ml_switcheroo_ir import LogicalGraph as IRGraph
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -161,6 +160,32 @@ class experimental:
     """Experimental AutoGraph APIs."""
 
     Feature = _FeatureEnum
+
+    if TYPE_CHECKING:
+
+        @overload
+        @staticmethod
+        def do_not_convert(func: F) -> F:
+            """Overload for direct function decoration.
+
+            Args:
+                func: Target function excluded from AutoGraph conversion.
+
+            Returns:
+                F: Unmodified target function marked as non-converted.
+            """
+
+        @overload
+        @staticmethod
+        def do_not_convert(func: None = None) -> Callable[[F], F]:
+            """Overload for factory decoration.
+
+            Args:
+                func: `None` when used as `@do_not_convert()` factory.
+
+            Returns:
+                Callable[[F], F]: Decorator marking a target function as excluded from conversion.
+            """
 
     @staticmethod
     def do_not_convert(

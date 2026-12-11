@@ -579,7 +579,7 @@ def test_scripts_check_api_parity(tmp_path: Path) -> None:
 
     ref_missing = GhostRef(name="nope", api_path="tf.nope_xyz", kind="function")
     assert check_api_parity.verify_v005_ref(tf, ref_missing) == [
-        "Missing minimum v0.0.5 API: tf.nope_xyz"
+        "Missing minimum v0.0.9 API: tf.nope_xyz"
     ]
 
     ref_not_cls = GhostRef(name="abs", api_path="tf.abs", kind="class")
@@ -608,8 +608,15 @@ def test_scripts_check_api_parity(tmp_path: Path) -> None:
                 self.a = a
                 self.b = b
 
-    _FakeTargetMod.DoclessCls.__doc__ = ""
-    _FakeTargetMod.DoclessCls.__init__.__annotations__.pop("a", None)
+    import inspect
+    from unittest.mock import patch
+
+    untyped_sig = inspect.Signature(
+        [
+            inspect.Parameter("a", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+            inspect.Parameter("b", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+        ]
+    )
     ref_edge = GhostRef(
         name="DoclessCls",
         api_path="tf.DoclessCls",
@@ -623,7 +630,11 @@ def test_scripts_check_api_parity(tmp_path: Path) -> None:
             GhostParam(name="missing_p", kind=ParameterKind.POSITIONAL_OR_KEYWORD),
         ],
     )
-    edge_errs = check_api_parity.verify_v005_ref(_FakeTargetMod, ref_edge)
+    with (
+        patch.object(inspect, "getdoc", return_value=""),
+        patch.object(inspect, "signature", return_value=untyped_sig),
+    ):
+        edge_errs = check_api_parity.verify_v005_ref(_FakeTargetMod, ref_edge)
     assert any("missing docstring" in e for e in edge_errs)
     assert any("missing alias tf.MissingAlias" in e for e in edge_errs)
     assert any("missing type annotation" in e for e in edge_errs)
@@ -721,6 +732,20 @@ def test_scripts_generate_api_snapshot(tmp_path: Path) -> None:
     bad_eco = tmp_path / "bad_eco.json"
     bad_eco.write_text('{"categories": "invalid"}', encoding="utf-8")
     assert generate_api_snapshot.build_api_from_ecosystem_snapshot(str(bad_eco)) == {}
+
+    from unittest.mock import patch
+
+    from ml_ecosystem_snapshots.errors import SnapshotNotFoundFault
+    from ml_switcheroo_ir.typeclasses import Err
+
+    with patch.object(
+        generate_api_snapshot,
+        "resolve_snapshot_path",
+        return_value=Err(SnapshotNotFoundFault(target="tensorflow_v2.21.0.json")),
+    ):
+        assert (
+            "tensorflow_v2.21.0.json" in generate_api_snapshot._resolve_default_ecosystem_snapshot()
+        )
 
 
 def test_scripts_rebuild_api_and_init(tmp_path: Path) -> None:
@@ -887,9 +912,9 @@ def test_ci_workflow_configuration() -> None:
     assert "PDM_BUILD_SCM_VERSION" in ci_yml
     assert "path: ../" not in ci_yml
     assert "--cov-report=json" in ci_yml
-    assert "ml_ecosystem_snapshots-0.0.5-py3-none-any.whl" in ci_yml
-    assert "ml_switcheroo_ir-0.0.4-py3-none-any.whl" in ci_yml
-    assert "ml_switcheroo_compiler-0.0.1-py3-none-any.whl" in ci_yml
+    assert "ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" in ci_yml
+    assert "ml_switcheroo_ir-0.0.9-py3-none-any.whl" in ci_yml
+    assert "ml_switcheroo_compiler-0.0.4-py3-none-any.whl" in ci_yml
 
     pre_commit = (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
     assert "--cov-report=json" in pre_commit
@@ -898,9 +923,16 @@ def test_ci_workflow_configuration() -> None:
     setup_sh = (repo_root / "setup_dev_env.sh").read_text(encoding="utf-8")
     assert "UV_DYNAMIC_VERSIONING_BYPASS" in setup_sh
     assert "PDM_BUILD_SCM_VERSION" in setup_sh
-    assert "ml_ecosystem_snapshots-0.0.5-py3-none-any.whl" in setup_sh
-    assert "ml_switcheroo_ir-0.0.4-py3-none-any.whl" in setup_sh
-    assert "ml_switcheroo_compiler-0.0.1-py3-none-any.whl" in setup_sh
+    assert "ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" in setup_sh
+    assert "ml_switcheroo_ir-0.0.9-py3-none-any.whl" in setup_sh
+    assert "ml_switcheroo_compiler-0.0.4-py3-none-any.whl" in setup_sh
 
     pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert 'requires-python = ">=3.10"' in pyproject
+
+
+def test_lint_typing_entrypoint() -> None:
+    """Verify ``scripts/lint_typing.py`` delegates to ``check_imports.main``."""
+    import scripts.lint_typing as lt
+
+    assert lt.main(("scripts/lint_typing.py",)) == 0

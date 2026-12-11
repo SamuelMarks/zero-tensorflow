@@ -3,62 +3,83 @@ repos:
     hooks:
       - id: ruff-format
         name: Ruff Format
-        entry: ruff format --check .
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec ruff format --check .'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: ruff-check
         name: Ruff Check
-        entry: ruff check .
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec ruff check .'
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: lint-typing
+        name: AST Haskell-Inspired Typing Linter
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/lint_typing.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: mypy
-        name: Mypy Type Check
-        entry: mypy --config-file pyproject.toml src scripts tests
+        name: Mypy Strict Type Check
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec mypy --config-file pyproject.toml src scripts tests'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: interrogate
         name: Interrogate Docstring Coverage
-        entry: interrogate -vv -f 100 -M -i -c pyproject.toml src scripts tests
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec interrogate -vv -f 100 -M -i -c pyproject.toml src scripts tests'
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: check-docstrings
+        name: AST Docstring & Argument Coverage
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/check_docstrings.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: pytest-cov
-        name: Pytest Coverage
-        entry: pytest --cov=src/zero_tensorflow --cov=scripts --cov-branch --cov-report=json --cov-fail-under=100 -m "not reference"
+        name: Pytest Line & Branch Coverage
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec pytest --cov=src/zero_tensorflow --cov=scripts --cov-branch --cov-report=json --cov-fail-under=100 -m "not reference"'
+        language: system
+        types: [python]
+        pass_filenames: false
+
+      - id: check-function-coverage
+        name: AST 100% Function Coverage
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/check_function_coverage.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: pytest-reference
         name: Pytest Reference Parity
-        entry: pytest -m "reference"
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec pytest -m "reference"'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: check-imports
         name: Check Disallowed Imports
-        entry: python3 scripts/check_imports.py
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/check_imports.py'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: check-api-parity
-        name: Check API Parity
-        entry: python3 scripts/check_api_parity.py
+        name: Check API Parity (ml-ecosystem-snapshots v0.0.9)
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/check_api_parity.py --check'
         language: system
         types: [python]
         pass_filenames: false
 
       - id: update-badges
         name: Update README Badges
-        entry: python3 scripts/update_badges.py --enforce
+        entry: sh -c 'PATH="$PWD/.venv/bin:$HOME/.local/bin:$PATH" exec python3 scripts/update_badges.py --enforce'
         language: system
         pass_filenames: false

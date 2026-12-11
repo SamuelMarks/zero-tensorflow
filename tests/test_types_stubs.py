@@ -27,7 +27,7 @@ def test_types_stubs() -> None:
     assert t_same.most_specific_common_supertype(fake_seq) is t_same
 
     proto = exp.SupportsTracingProtocol("float32")
-    traced = proto.__tf_tracing_type__()
+    traced = proto.tracing_type()
     assert isinstance(traced, exp.TraceType)
 
     fn_t = exp.FunctionType()

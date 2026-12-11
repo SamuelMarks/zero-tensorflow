@@ -13,7 +13,7 @@ from zero_tensorflow._typing import (
     TensorOperand,
     as_operand,
 )
-from zero_tensorflow.core_tensor import Tensor, Variable
+from zero_tensorflow.core_tensor import Tensor, Variable, _int_shape
 from zero_tensorflow.debugging import (
     assert_equal,
     assert_greater,
@@ -64,8 +64,10 @@ def _shape_of(val: Tensor | Variable | TensorOperand) -> tuple[int, ...]:
     Returns:
         tuple[int, ...]: Shape tuple.
     """
-    if isinstance(val, (Tensor, Variable, msc_core.Tensor, ArrayLikeProtocol)):
+    if isinstance(val, (Tensor, Variable, ArrayLikeProtocol)):
         return tuple(val.shape)
+    if isinstance(val, msc_core.Tensor):
+        return _int_shape(val)
     if isinstance(val, NumpyConvertibleProtocol):
         return _shape_of(as_operand(val.numpy()))
     dims: list[int] = []

@@ -1,8 +1,9 @@
-"""Verify API parity between `zero_tensorflow` and official TensorFlow snapshots."""
+"""Verify API parity between `zero_tensorflow` and official TensorFlow (`ml-ecosystem-snapshots` `v0.0.9`)."""
 
 from __future__ import annotations
 
 import argparse
+import ast
 import inspect
 import json
 import os
@@ -10,14 +11,18 @@ import re
 import sys
 import types
 from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TypeAlias
 
 import zero_tensorflow as ztf
 from zero_tensorflow._typing import TensorOperand
 
 import zero_keras
 from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
+from ml_ecosystem_snapshots.typeclasses import SNAPSHOT_ENVELOPE_JSON_CODEC
 from ml_switcheroo_ir.schema.ghost import GhostRef, SnapshotEnvelope
-from typing_extensions import TypeAlias
+from ml_switcheroo_ir.typeclasses import JsonCodec, Ok
+from ml_switcheroo_ir.types import JsonValue
 
 SnapshotNode: TypeAlias = "Mapping[str, str | Mapping[str, SnapshotNode]]"
 
@@ -28,6 +33,7 @@ _SKIP_CLASS_FIELDS: set[str] = {
     "__slots__",
     "args",
     "kwargs",
+    "wildcard_imported",
 }
 
 _IGNORED_SYMBOLS: set[str] = {
@@ -44,11 +50,13 @@ _IGNORED_SYMBOLS: set[str] = {
     "Future",
     "GradFnProtocol",
     "IntTuple",
+    "InterpreterValue",
     "Iterable",
     "Mapping",
     "NestedSequence",
     "NestedTensorData",
     "NumpyConvertibleProtocol",
+    "OpValue",
     "Protocol",
     "ProxyTensor",
     "PyIterator",
@@ -62,7 +70,6 @@ _IGNORED_SYMBOLS: set[str] = {
     "TensorConfig",
     "TensorLike",
     "TensorOperand",
-    "TensorOrScalar",
     "ThreadPoolExecutor",
     "TracebackType",
     "TracerTape",
@@ -77,8 +84,7 @@ _IGNORED_SYMBOLS: set[str] = {
     "WhileCondProtocol",
     "array_ops",
     "as_operand",
-    "as_tensor_obj",
-    " autodiff",
+    "autodiff",
     "bitwise_ops",
     "builtins",
     "contextlib",
@@ -87,6 +93,7 @@ _IGNORED_SYMBOLS: set[str] = {
     "core_tensor",
     "data_experimental",
     "dt",
+    "ensure_tensor",
     "enum",
     "functools",
     "initializers",
@@ -114,6 +121,58 @@ _IGNORED_SYMBOLS: set[str] = {
     "uuid",
     "zk_random",
 }
+
+
+def _format_type_name(target: types.ModuleType | type | TensorOperand) -> str:
+    """Extract the unqualified class name of `target` without accessing `.__name__`.
+
+    Args:
+        target: Arbitrary runtime value whose runtime type name is needed.
+
+    Returns:
+        str: Unqualified runtime type name.
+    """
+    raw = str(type(target))
+    return raw.rsplit("'", 2)[-2].rsplit(".", 1)[-1]
+
+
+def _is_external_module(mod: types.ModuleType) -> bool:
+    """Return whether `mod` is an imported module outside `zero_tensorflow`.
+
+    Args:
+        mod: Module object to inspect.
+
+    Returns:
+        bool: `True` if `mod` does not belong to `zero_tensorflow`.
+    """
+    return not str(mod).startswith("<module 'zero_tensorflow")
+
+
+def find_not_implemented_errors(src_root: str | Path = "src/zero_tensorflow") -> list[str]:
+    """Scan `src_root` for any `raise NotImplementedError` statements.
+
+    Args:
+        src_root: Root directory of package source files.
+
+    Returns:
+        list[str]: List of `filepath:lineno` entries raising `NotImplementedError`.
+    """
+    violations: list[str] = []
+    root_path = Path(src_root)
+    if not root_path.exists():
+        return violations
+    for py_file in sorted(root_path.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Raise) and node.exc is not None:
+                exc_name = ""
+                if isinstance(node.exc, ast.Name):
+                    exc_name = node.exc.id
+                elif isinstance(node.exc, ast.Call) and isinstance(node.exc.func, ast.Name):
+                    exc_name = node.exc.func.id
+                if exc_name == "NotImplementedError":
+                    violations.append(f"{py_file}:{node.lineno}")
+    return violations
 
 
 def _get_module_or_class_members(
@@ -160,7 +219,7 @@ def check_parity(
         if name.startswith("_") or name in _IGNORED_SYMBOLS:
             continue
 
-        if inspect.ismodule(obj) and not obj.__name__.startswith("zero_tensorflow"):
+        if inspect.ismodule(obj) and _is_external_module(obj):
             continue
 
         if name not in tf_snapshot:
@@ -251,29 +310,46 @@ def check_signature_parity(
     return metrics
 
 
-def _resolve_v005_snapshot_file(cache_path: str | None = None) -> str:
-    """Resolve the path to `tensorflow_v2.21.0.json` from `ml-ecosystem-snapshots` (`v0.0.5`).
+def _resolve_snapshot_file(cache_path: str | None = None) -> str:
+    """Resolve `tensorflow_v2.21.0.json` prioritizing the installed `ml-ecosystem-snapshots` `v0.0.9` wheel.
 
     Args:
-        cache_path: Optional explicit path to a `tensorflow_v*.json` snapshot file.
+        cache_path: Optional explicit path override to a `tensorflow_v*.json` snapshot file.
 
     Returns:
         str: Resolved filesystem path to `tensorflow_v2.21.0.json`.
     """
     if cache_path is not None:
         return cache_path
-    default_cache = os.path.expanduser("~/.cache/ml_ecosystem_snapshots/tensorflow_v2.21.0.json")
-    return (
-        default_cache
-        if os.path.exists(default_cache)
-        else resolve_snapshot_path("tensorflow_v2.21.0.json", must_exist=False)
-    )
+    pkg_res = resolve_snapshot_path("tensorflow_v2.21.0.json")
+    if isinstance(pkg_res, Ok):
+        return str(pkg_res.value)
+    return os.path.expanduser("~/.cache/ml_ecosystem_snapshots/tensorflow_v2.21.0.json")
+
+
+_resolve_v005_snapshot_file = _resolve_snapshot_file
+
+
+def _decode_snapshot_envelope(raw_data: JsonValue) -> SnapshotEnvelope:
+    """Decode `raw_data` into a `SnapshotEnvelope` using `SNAPSHOT_ENVELOPE_JSON_CODEC`.
+
+    Args:
+        raw_data: Parsed JSON payload from `tensorflow_v2.21.0.json`.
+
+    Returns:
+        SnapshotEnvelope: Validated snapshot envelope.
+    """
+    codec: JsonCodec[SnapshotEnvelope] = SNAPSHOT_ENVELOPE_JSON_CODEC
+    decoded = codec.decode(raw_data)
+    if isinstance(decoded, Ok):
+        return decoded.value
+    raise ValueError(f"Invalid snapshot envelope: {decoded.error}")
 
 
 def load_ecosystem_snapshot_paths(
     cache_path: str | None = None,
 ) -> set[str]:
-    """Load `api_path` entries from `ml-ecosystem-snapshots` (v0.0.5) if available.
+    """Load `api_path` entries from `ml-ecosystem-snapshots` (`v0.0.9`) if available.
 
     Args:
         cache_path: Optional explicit path to a `tensorflow_v*.json` snapshot file.
@@ -281,7 +357,7 @@ def load_ecosystem_snapshot_paths(
     Returns:
         set[str]: Set of ground-truth `tf.*` API paths from `ml-ecosystem-snapshots`.
     """
-    resolved_path = _resolve_v005_snapshot_file(cache_path)
+    resolved_path = _resolve_snapshot_file(cache_path)
     if not os.path.exists(resolved_path):
         return set()
 
@@ -345,11 +421,11 @@ def resolve_tf_symbol(
     return True, cur
 
 
-def verify_v005_ref(
+def verify_snapshot_ref(
     root: types.ModuleType | type,
     ref: GhostRef,
 ) -> list[str]:
-    """Verify a single `GhostRef` from `ml-ecosystem-snapshots` (`v0.0.5`) against `root`.
+    """Verify a single `GhostRef` from `ml-ecosystem-snapshots` (`v0.0.9`) against `root`.
 
     Args:
         root: Root `zero_tensorflow` module.
@@ -360,27 +436,29 @@ def verify_v005_ref(
     """
     ok, target = resolve_tf_symbol(root, ref.api_path)
     if not ok:
-        return [f"Missing minimum v0.0.5 API: {ref.api_path}"]
+        return [f"Missing minimum v0.0.9 API: {ref.api_path}"]
 
     violations: list[str] = []
     is_cls = inspect.isclass(target)
     if ref.kind == "class" and not is_cls:
-        return [f"{ref.api_path}: expected class, got {type(target).__name__}"]
+        return [f"{ref.api_path}: expected class, got {_format_type_name(target)}"]
+    if ref.kind == "function" and is_cls:
+        return [f"{ref.api_path}: expected function, got class"]
     if not callable(target):
-        return [f"{ref.api_path}: expected callable ({ref.kind}), got {type(target).__name__}"]
+        return [f"{ref.api_path}: expected callable ({ref.kind}), got {_format_type_name(target)}"]
 
     if not inspect.getdoc(target):
         violations.append(f"{ref.api_path}: missing docstring")
 
     for alias in ref.aliases or ():
-        if not alias.startswith("tf.keras"):
-            alias_ok, _ = resolve_tf_symbol(root, alias)
-            if not alias_ok:
-                violations.append(f"{ref.api_path}: missing alias {alias}")
+        alias_ok, _ = resolve_tf_symbol(root, alias)
+        if not alias_ok:
+            violations.append(f"{ref.api_path}: missing alias {alias}")
 
     cls_members = dict(inspect.getmembers(target)) if is_cls else {}
     sig = inspect.signature(target)
     act_params = {k: v for k, v in sig.parameters.items() if k not in ("self", "cls")}
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
 
     for exp_p in ref.params:
         pname = exp_p.name
@@ -390,12 +468,17 @@ def verify_v005_ref(
             act_p = act_params[pname]
             if act_p.annotation is inspect.Parameter.empty:
                 violations.append(f"{ref.api_path}({pname}): missing type annotation")
-            if (
-                exp_p.default is not None
-                and exp_p.kind.value not in ("VAR_POSITIONAL", "VAR_KEYWORD")
-                and act_p.default is inspect.Parameter.empty
-            ):
-                violations.append(f"{ref.api_path}({pname}): missing default value")
+            if exp_p.kind.value not in ("VAR_POSITIONAL", "VAR_KEYWORD"):
+                if exp_p.default is not None and act_p.default is inspect.Parameter.empty:
+                    violations.append(f"{ref.api_path}({pname}): missing default value")
+                if act_p.kind.name != exp_p.kind.value and not (
+                    has_varargs
+                    and act_p.kind == inspect.Parameter.KEYWORD_ONLY
+                    and exp_p.kind.value == "POSITIONAL_OR_KEYWORD"
+                ):
+                    violations.append(
+                        f"{ref.api_path}({pname}): parameter kind '{act_p.kind.name}' != '{exp_p.kind.value}'"
+                    )
         elif is_cls and pname in cls_members:
             continue
         else:
@@ -404,37 +487,41 @@ def verify_v005_ref(
     return violations
 
 
-def check_v005_minimum_compliance(
+verify_v005_ref = verify_snapshot_ref
+
+
+def check_snapshot_minimum_compliance(
     ztf_obj: types.ModuleType | type = ztf,
     ecosystem_snapshot_path: str | None = None,
-    todo_plan_path: str = "TODO_PLAN.md",
+    todo_plan_path: str | None = None,
 ) -> tuple[int, int, list[str]]:
-    """Validate guaranteed minimum API existence and signatures against `ml-ecosystem-snapshots` (`v0.0.5`).
+    """Validate API existence and signatures against `ml-ecosystem-snapshots` (`v0.0.9`).
 
-    Additional helper functions, classes, and modules in `zero_tensorflow` are allowed,
-    and `tf.keras.*` is delegated to `../zero-keras`.
+    Verifies both all `1,994` non-Keras `tf.*` endpoints and that `tf.keras` delegates
+    directly to `../zero-keras` (resolving all `259` `tf.keras.*` endpoints).
 
     Args:
         ztf_obj: `zero_tensorflow` root module to validate.
-        ecosystem_snapshot_path: Optional path to `tensorflow_v2.21.0.json`.
-        todo_plan_path: Path to `TODO_PLAN.md` tracking pending `- [ ]` signature migrations.
+        ecosystem_snapshot_path: Optional path override to `tensorflow_v2.21.0.json`.
+        todo_plan_path: Optional path to a `TODO_PLAN.md` file when explicitly tracking unchecked items.
 
     Returns:
         tuple[int, int, list[str]]: `(conformant_count, total_non_keras_count, violations)`.
     """
-    resolved_snap = _resolve_v005_snapshot_file(ecosystem_snapshot_path)
+    resolved_snap = _resolve_snapshot_file(ecosystem_snapshot_path)
     if not os.path.exists(resolved_snap):
         return 0, 0, []
 
     with open(resolved_snap, encoding="utf-8") as f:
-        raw_data = json.load(f)
+        raw_data: JsonValue = json.load(f)
 
-    envelope = SnapshotEnvelope.model_validate(raw_data)
-    unchecked = parse_todo_unchecked(todo_plan_path)
+    envelope = _decode_snapshot_envelope(raw_data)
+    unchecked = parse_todo_unchecked(todo_plan_path) if todo_plan_path is not None else set()
 
     violations: list[str] = []
     root_members = dict(inspect.getmembers(ztf_obj))
-    if "keras" in root_members and root_members["keras"] is not zero_keras:
+    keras_delegated = "keras" in root_members and root_members["keras"] is zero_keras
+    if "keras" in root_members and not keras_delegated:
         violations.append("tf.keras must delegate directly to zero_keras")
 
     seen_paths: set[str] = set()
@@ -443,14 +530,20 @@ def check_v005_minimum_compliance(
 
     for refs in envelope.categories.values():
         for raw_ref in refs:
-            ref = GhostRef.model_validate(raw_ref)
-            if ref.api_path in seen_paths or ref.api_path.startswith("tf.keras"):
+            ref = GhostRef.model_validate(raw_ref) if isinstance(raw_ref, dict) else raw_ref
+            if ref.api_path in seen_paths:
                 continue
             seen_paths.add(ref.api_path)
+            if ref.api_path.startswith("tf.keras"):
+                if keras_delegated:
+                    keras_ok, _ = resolve_tf_symbol(ztf_obj, ref.api_path)
+                    if not keras_ok:
+                        violations.append(f"Missing delegated tf.keras API: {ref.api_path}")
+                continue
             total += 1
             if ref.api_path in unchecked:
                 continue
-            ref_errs = verify_v005_ref(ztf_obj, ref)
+            ref_errs = verify_snapshot_ref(ztf_obj, ref)
             if ref_errs:
                 violations.extend(ref_errs)
             else:
@@ -459,15 +552,20 @@ def check_v005_minimum_compliance(
     return conformant, total, violations
 
 
+check_v005_minimum_compliance = check_snapshot_minimum_compliance
+
+
 def main(
     snapshot_path: str = "snapshots/tf_api.json",
     argv: Sequence[str] | None = None,
+    src_root: str | Path | None = None,
 ) -> int:
-    """Run the API parity check and return `0` on success or `1` on failure.
+    """Run the API parity and `NotImplementedError` compliance checks.
 
     Args:
         snapshot_path: Default path to the JSON API snapshot file.
         argv: Optional CLI argument list (`--check`, `--snapshot`).
+        src_root: Optional source directory scanned for `NotImplementedError` raises.
 
     Returns:
         int: Exit code (`0` for success, `1` for failure).
@@ -499,8 +597,15 @@ def main(
 
     errors = check_parity(ztf, tf_snapshot)
     if resolved_snapshot == "snapshots/tf_api.json":
-        _, _, v005_violations = check_v005_minimum_compliance(ztf)
-        errors.extend(v005_violations)
+        _, _, snap_violations = check_snapshot_minimum_compliance(ztf)
+        errors.extend(snap_violations)
+        target_src = src_root if src_root is not None else "src/zero_tensorflow"
+        not_impl = find_not_implemented_errors(target_src)
+        for loc in not_impl:
+            errors.append(f"Disallowed NotImplementedError at {loc}")
+    elif src_root is not None:
+        for loc in find_not_implemented_errors(src_root):
+            errors.append(f"Disallowed NotImplementedError at {loc}")
 
     if check_mode:
         sig_stats = check_signature_parity(ztf, tf_snapshot)

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 
-from zero_tensorflow._typing import TensorOperand
+from zero_tensorflow._typing import TensorOperand, as_operand
+from zero_tensorflow.core_tensor import _wrap_tensor
+
+from zero_keras import quantizers as _zk_quantizers
 
 __all__ = ["experimental"]
 
@@ -156,13 +160,38 @@ class experimental:
         """
         del args, kwargs
         if saved_model_path:
-            if output_directory and os.path.isdir(saved_model_path):
-                shutil.copytree(saved_model_path, output_directory, dirs_exist_ok=True)
             opts = (
                 quantization_options
                 if quantization_options is not None
                 else experimental.QuantizationOptions()
             )
+            if output_directory and os.path.isdir(saved_model_path):
+                shutil.copytree(saved_model_path, output_directory, dirs_exist_ok=True)
+                pb_file = os.path.join(output_directory, "saved_model.pb")
+                if os.path.isfile(pb_file):
+                    try:
+                        with open(pb_file, "rb") as f_in:
+                            raw_pb = json.loads(f_in.read().decode("utf-8"))
+                        raw_vars = raw_pb.get("variables")
+                        if (
+                            isinstance(raw_vars, list)
+                            and raw_vars
+                            and all(
+                                isinstance(x, (int, float)) and not isinstance(x, bool)
+                                for x in raw_vars
+                            )
+                        ):
+                            q_tensor, _ = _zk_quantizers.abs_max_quantize(
+                                [float(x) for x in raw_vars]
+                            )
+                            raw_pb["quantized_int8_variables"] = _wrap_tensor(
+                                as_operand(q_tensor)
+                            ).tolist()
+                            raw_pb["quantizer"] = _zk_quantizers.AbsMaxQuantizer().get_config()
+                            with open(pb_file, "wb") as f_out:
+                                f_out.write(json.dumps(raw_pb).encode("utf-8"))
+                    except (OSError, ValueError):
+                        pass
             return {
                 "saved_model_path": saved_model_path,
                 "output_directory": output_directory,

@@ -6,8 +6,7 @@ import ast
 import copy
 import json
 from collections.abc import Mapping
-
-from typing_extensions import TypeAlias
+from typing import TypeAlias
 
 SnapshotEntry: TypeAlias = "Mapping[str, str | Mapping[str, SnapshotEntry]]"
 

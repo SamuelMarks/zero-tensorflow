@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import zero_tensorflow as tf
 from zero_tensorflow import SparseTensor, Tensor, debugging
@@ -231,8 +232,12 @@ def _nest_inc(*args: TensorOperand, **kwargs: TensorOperand) -> TensorOperand:
     return x + 1 if isinstance(x, int) else 0
 
 
-def test_control_flow_ops_behavioral() -> None:
-    """Verify control flow, fold/scan/map, assertions, gradients, scopes, and runtime helpers."""
+def test_control_flow_ops_behavioral(tmp_path: Path) -> None:
+    """Verify control flow, fold/scan/map, assertions, gradients, scopes, and runtime helpers.
+
+    Args:
+        tmp_path: Temporary directory path fixture.
+    """
     assert _to_bool(Tensor(True)) is True
     assert _to_bool(Tensor(0)) is False
     assert _to_bool(Tensor([1, 2])) is True
@@ -610,10 +615,16 @@ def test_control_flow_ops_behavioral() -> None:
     assert "age" in parse_spec and "id_feat" in parse_spec
     assert len(tf.feature_column.shared_embeddings([id_col], dimension=2)) == 1
     assert tf.feature_column.weighted_categorical_column(id_col, "w").is_sparse is True
+    vocab_path = tmp_path / "vocab.txt"
+    vocab_path.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
     vf_col = tf.feature_column.categorical_column_with_vocabulary_file(
-        "vf", "dummy_file", vocabulary_size=2
+        "vf", str(vocab_path), vocabulary_size=2
     )
     assert vf_col["type"] == "vocabulary_file"
+    vf_missing = tf.feature_column.categorical_column_with_vocabulary_file(
+        "vf_missing", str(tmp_path / "missing_vocab.txt")
+    )
+    assert vf_missing["type"] == "vocabulary_file"
 
     # TFLite converter & interpreter verification
     @tf.function
@@ -844,20 +855,36 @@ def test_array_ops_behavioral() -> None:
 
         @property
         def shape(self) -> tuple[int, ...]:
-            """Return 1-D shape."""
+            """Return 1-D shape.
+
+            Returns:
+                tuple[int, ...]: `(2,)`.
+            """
             return (2,)
 
         @property
         def size(self) -> int:
-            """Return element count."""
+            """Return element count.
+
+            Returns:
+                int: Element count `2`.
+            """
             return 2
 
         def tolist(self) -> list[float]:
-            """Return Python list."""
+            """Return Python list.
+
+            Returns:
+                list[float]: `[1.0, 2.0]`.
+            """
             return [1.0, 2.0]
 
         def item(self) -> float:
-            """Return first element."""
+            """Return first element.
+
+            Returns:
+                float: `1.0`.
+            """
             return 1.0
 
     c_proto = tf.constant(_FakeConstArray())
@@ -871,9 +898,9 @@ def test_array_ops_behavioral() -> None:
     ctt = tf.convert_to_tensor([1.0, 2.0], dtype_hint=tf.float32)
     assert ctt is not None and ctt.dtype == tf.float32
 
-    assert tf.constant_initializer(3.0)((2,)).shape == (2,)
-    assert tf.ones_initializer()((2,)).shape == (2,)
-    assert tf.zeros_initializer()((2,)).shape == (2,)
+    assert tf.Tensor(tf.constant_initializer(3.0)((2,))).shape == (2,)
+    assert tf.Tensor(tf.ones_initializer()((2,))).shape == (2,)
+    assert tf.Tensor(tf.zeros_initializer()((2,))).shape == (2,)
     assert isinstance(
         tf.random_normal_initializer(0.0, 1.0, seed=1),
         tf.keras.initializers.RandomNormal,

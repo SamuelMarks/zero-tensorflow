@@ -15,13 +15,14 @@ from zero_tensorflow._typing import (
     TensorOperand,
     as_operand,
 )
-from zero_tensorflow.core_tensor import Tensor, _to_tensor, _wrap_tensor
+from zero_tensorflow.core_tensor import Tensor, _int_shape, _to_tensor, _wrap_tensor
 from zero_tensorflow.dtypes import DType
+from zero_tensorflow.errors_adt import ConfigurationFault, ZeroTensorFlowValueError
 
 import ml_switcheroo_compiler.core as msc_core
 import ml_switcheroo_compiler.ops as _ops
 from ml_switcheroo_compiler.core.config import config as _compiler_config
-from ml_switcheroo_compiler.core.shape import TensorOrScalar
+from ml_switcheroo_compiler.core.shape import OpValue
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from zero_keras import ops as _k_ops
 
@@ -111,15 +112,12 @@ def _ensure_tensor(x: Tensor | TensorOperand) -> msc_core.Tensor:
     Returns:
         msc_core.Tensor: Compiler tensor instance.
     """
-    if isinstance(x, Tensor):
-        return _to_tensor(x)
     if isinstance(x, msc_core.Tensor):
         return x
-    res: msc_core.Tensor = _k_ops.convert_to_tensor(x)
-    return res
+    return _to_tensor(x)
 
 
-def _to_py_nested(val: Tensor | TensorOperand | TensorOrScalar) -> NestedTensorData:
+def _to_py_nested(val: Tensor | TensorOperand | OpValue) -> NestedTensorData:
     """Convert a tensor or array-like operand into nested Python lists/floats.
 
     Args:
@@ -256,11 +254,12 @@ def resize(
     """
     del name
     t_img = _ensure_tensor(images)
+    img_shape = _int_shape(t_img)
     target_h = int(size[0])
     target_w = int(size[1])
-    if preserve_aspect_ratio and len(t_img.shape) >= 3:
-        cur_h = max(1, t_img.shape[-3])
-        cur_w = max(1, t_img.shape[-2])
+    if preserve_aspect_ratio and len(img_shape) >= 3:
+        cur_h = max(1, img_shape[-3])
+        cur_w = max(1, img_shape[-2])
         scale = min(target_h / float(cur_h), target_w / float(cur_w))
         target_h = max(1, int(round(cur_h * scale)))
         target_w = max(1, int(round(cur_w * scale)))
@@ -270,24 +269,24 @@ def resize(
         return _wrap_tensor(as_operand(res))
 
     py_img = _to_py_nested(t_img)
-    if len(t_img.shape) == 3 and isinstance(py_img, list):
+    if len(img_shape) == 3 and isinstance(py_img, list):
         out_3d = _resize_3d(
             py_img,
-            t_img.shape[0],
-            t_img.shape[1],
-            t_img.shape[2],
+            img_shape[0],
+            img_shape[1],
+            img_shape[2],
             target_h,
             target_w,
             method,
         )
         return Tensor(out_3d, dtype=t_img.dtype)
-    if len(t_img.shape) == 4 and isinstance(py_img, list):
+    if len(img_shape) == 4 and isinstance(py_img, list):
         out_4d = [
             _resize_3d(
                 b_slice if isinstance(b_slice, list) else [],
-                t_img.shape[1],
-                t_img.shape[2],
-                t_img.shape[3],
+                img_shape[1],
+                img_shape[2],
+                img_shape[3],
                 target_h,
                 target_w,
                 method,
@@ -324,22 +323,24 @@ def crop_and_resize(
     """
     del name
     t_img = _ensure_tensor(image)
+    img_shape = _int_shape(t_img)
     crop_h = int(crop_size[0])
     crop_w = int(crop_size[1])
     if _tracer.is_tracing or not _compiler_config.eager_mode:
         t_boxes = _ensure_tensor(boxes)
+        boxes_shape = _int_shape(t_boxes)
         t_ind = _ensure_tensor(box_indices)
-        num_b = t_boxes.shape[0] if t_boxes.shape else 1
-        depth_c = t_img.shape[3] if len(t_img.shape) >= 4 else 1
+        num_b = boxes_shape[0] if boxes_shape else 1
+        depth_c = img_shape[3] if len(img_shape) >= 4 else 1
         del t_ind
         return _wrap_tensor(_ops.zeros((num_b, crop_h, crop_w, depth_c), dtype=t_img.dtype))
 
     py_img = _to_py_nested(t_img)
     py_boxes = _to_py_nested(boxes)
     py_ind = _to_py_nested(box_indices)
-    img_h = t_img.shape[1]
-    img_w = t_img.shape[2]
-    depth = t_img.shape[3]
+    img_h = img_shape[1]
+    img_w = img_shape[2]
+    depth = img_shape[3]
     boxes_list = py_boxes if isinstance(py_boxes, list) else []
     ind_list = py_ind if isinstance(py_ind, list) else []
     img_list = py_img if isinstance(py_img, list) else []
@@ -564,11 +565,17 @@ def non_max_suppression_padded(
         tuple[Tensor, Tensor]: Selected padded indices tensor and valid count tensor.
 
     Raises:
-        NotImplementedError: If `boxes` or `scores` is `None`.
+        ZeroTensorFlowValueError: If `boxes` or `scores` is `None`.
     """
     del name, sorted_input, canonicalized_coordinates, tile_size, args, kwargs
     if boxes is None or scores is None:
-        raise NotImplementedError("Not implemented")
+        raise ZeroTensorFlowValueError(
+            ConfigurationFault(
+                component="tf.image.non_max_suppression_padded",
+                parameter="boxes/scores",
+                reason="boxes and scores are required",
+            )
+        )
     selected = non_max_suppression(
         boxes,
         scores,
@@ -637,7 +644,7 @@ def rgb_to_hsv(images: Tensor | TensorOperand, name: str | None = None) -> Tenso
     del name
     t_img = _ensure_tensor(images)
     if _tracer.is_tracing or not _compiler_config.eager_mode:
-        return _wrap_tensor(_ops.zeros(t_img.shape, dtype=t_img.dtype))
+        return _wrap_tensor(_ops.zeros(_int_shape(t_img), dtype=t_img.dtype))
     converted = _map_color_channels(_to_py_nested(t_img), ("rgb_to_hsv",))
     return Tensor(converted, dtype=t_img.dtype)
 
@@ -655,7 +662,7 @@ def hsv_to_rgb(images: Tensor | TensorOperand, name: str | None = None) -> Tenso
     del name
     t_img = _ensure_tensor(images)
     if _tracer.is_tracing or not _compiler_config.eager_mode:
-        return _wrap_tensor(_ops.zeros(t_img.shape, dtype=t_img.dtype))
+        return _wrap_tensor(_ops.zeros(_int_shape(t_img), dtype=t_img.dtype))
     converted = _map_color_channels(_to_py_nested(t_img), ("hsv_to_rgb",))
     return Tensor(converted, dtype=t_img.dtype)
 
@@ -685,7 +692,7 @@ def yiq_to_rgb(images: Tensor | TensorOperand) -> Tensor:
     """
     t_img = _ensure_tensor(images)
     if _tracer.is_tracing or not _compiler_config.eager_mode:
-        return _wrap_tensor(_ops.zeros(t_img.shape, dtype=t_img.dtype))
+        return _wrap_tensor(_ops.zeros(_int_shape(t_img), dtype=t_img.dtype))
     converted = _map_color_channels(_to_py_nested(t_img), ("yiq_to_rgb",))
     return Tensor(converted, dtype=t_img.dtype)
 
@@ -701,7 +708,7 @@ def rgb_to_yiq(images: Tensor | TensorOperand) -> Tensor:
     """
     t_img = _ensure_tensor(images)
     if _tracer.is_tracing or not _compiler_config.eager_mode:
-        return _wrap_tensor(_ops.zeros(t_img.shape, dtype=t_img.dtype))
+        return _wrap_tensor(_ops.zeros(_int_shape(t_img), dtype=t_img.dtype))
     converted = _map_color_channels(_to_py_nested(t_img), ("rgb_to_yiq",))
     return Tensor(converted, dtype=t_img.dtype)
 
@@ -731,9 +738,10 @@ def _crop_or_pad_axis(
     if cur_size < target_size:
         before = (target_size - cur_size) // 2
         after = target_size - cur_size - before
-        before_shape = list(t.shape)
+        t_shape = _int_shape(t)
+        before_shape = list(t_shape)
         before_shape[axis] = before
-        after_shape = list(t.shape)
+        after_shape = list(t_shape)
         after_shape[axis] = after
         parts: list[msc_core.Tensor] = []
         if before > 0:
@@ -741,7 +749,7 @@ def _crop_or_pad_axis(
         parts.append(t)
         parts.append(_ops.zeros(tuple(after_shape), dtype=t.dtype))
         del ndim
-        return _k_ops.concatenate(parts, axis=axis)
+        return _ensure_tensor(_k_ops.concatenate(parts, axis=axis))
     return t
 
 
@@ -768,7 +776,7 @@ def resize_with_crop_or_pad(
     if image is None:
         return _wrap_tensor(_ops.zeros((target_height, target_width, 1)))
     t_img = _ensure_tensor(image)
-    shape = t_img.shape
+    shape = _int_shape(t_img)
     if len(shape) == 4:
         t_h = _crop_or_pad_axis(t_img, 1, shape[1], target_height, 4)
         t_hw = _crop_or_pad_axis(t_h, 2, shape[2], target_width, 4)
@@ -807,7 +815,7 @@ def crop_to_bounding_box(
     if image is None:
         return _wrap_tensor(_ops.zeros((target_height, target_width, 1)))
     t_img = _ensure_tensor(image)
-    shape = t_img.shape
+    shape = _int_shape(t_img)
     if len(shape) == 4:
         s1 = as_operand(_k_ops.slice(t_img, 1, offset_height, offset_height + target_height, 1))
         s2 = as_operand(
@@ -845,13 +853,19 @@ def extract_patches(
         Tensor: Extracted patches tensor of shape `[batch, out_rows, out_cols, size_rows * size_cols * depth]`.
 
     Raises:
-        NotImplementedError: If `images`, `sizes`, or `strides` is `None`.
+        ZeroTensorFlowValueError: If `images`, `sizes`, or `strides` is `None`.
     """
     del name
     if images is None or sizes is None or strides is None:
-        raise NotImplementedError("Not implemented")
+        raise ZeroTensorFlowValueError(
+            ConfigurationFault(
+                component="tf.image.extract_patches",
+                parameter="images/sizes/strides",
+                reason="images, sizes, and strides are required",
+            )
+        )
     t_img = _ensure_tensor(images)
-    b, h, w, c = t_img.shape
+    b, h, w, c = _int_shape(t_img)
     kh, kw = int(sizes[1]), int(sizes[2])
     sh, sw = int(strides[1]), int(strides[2])
     rh = int(rates[1]) if rates is not None and len(rates) > 1 else 1
@@ -1693,22 +1707,23 @@ def image_gradients(
     """
     t_img = Tensor(image)
     raw = _ensure_tensor(t_img)
-    if len(raw.shape) != 4 or _tracer.is_tracing:
-        z = _wrap_tensor(_ops.zeros(raw.shape, dtype=raw.dtype))
+    raw_shape = _int_shape(raw)
+    if len(raw_shape) != 4 or _tracer.is_tracing:
+        z = _wrap_tensor(_ops.zeros(raw_shape, dtype=raw.dtype))
         return (z, z)
-    b, h, w, c = raw.shape
+    b, h, w, c = raw_shape
     if h > 1:
         dy_valid = _ensure_tensor(t_img[:, 1:, :, :] - t_img[:, :-1, :, :])
         dy_pad = _ops.zeros((b, 1, w, c), dtype=raw.dtype)
         dy = _wrap_tensor(_k_ops.concatenate([dy_valid, dy_pad], axis=1))
     else:
-        dy = _wrap_tensor(_ops.zeros(raw.shape, dtype=raw.dtype))
+        dy = _wrap_tensor(_ops.zeros(raw_shape, dtype=raw.dtype))
     if w > 1:
         dx_valid = _ensure_tensor(t_img[:, :, 1:, :] - t_img[:, :, :-1, :])
         dx_pad = _ops.zeros((b, h, 1, c), dtype=raw.dtype)
         dx = _wrap_tensor(_k_ops.concatenate([dx_valid, dx_pad], axis=2))
     else:
-        dx = _wrap_tensor(_ops.zeros(raw.shape, dtype=raw.dtype))
+        dx = _wrap_tensor(_ops.zeros(raw_shape, dtype=raw.dtype))
     return (dy, dx)
 
 

@@ -17,7 +17,14 @@ from zero_tensorflow._typing import (
     ValuesHolderProtocol,
     as_operand,
 )
-from zero_tensorflow.core_tensor import Tensor, _to_tensor, _wrap, _wrap_tensor, to_dtype
+from zero_tensorflow.core_tensor import (
+    Tensor,
+    _int_shape,
+    _to_tensor,
+    _wrap,
+    _wrap_tensor,
+    to_dtype,
+)
 from zero_tensorflow.dtypes import DType
 
 import ml_switcheroo_compiler.core as msc_core
@@ -204,9 +211,9 @@ def sparse_dense_matmul(
     val_a = _extract_values(sp_a)
     val_b = _to_tensor(b)
     if adjoint_a and len(val_a.shape) >= 2:
-        val_a = _k_ops.transpose(val_a)
+        val_a = _to_tensor(_k_ops.transpose(val_a))
     if adjoint_b and len(val_b.shape) >= 2:
-        val_b = _k_ops.transpose(val_b)
+        val_b = _to_tensor(_k_ops.transpose(val_b))
     return _wrap_tensor(as_operand(_ops.matmul(val_a, val_b)))
 
 
@@ -256,10 +263,10 @@ def concat(
     del name, expand_nonconcat_dims
     actual_axis = axis_arg if axis_arg is not None else axis
     vals = [_extract_values(x) for x in sp_inputs]
-    res = _k_ops.concatenate(vals, axis=actual_axis)
+    res = _to_tensor(_k_ops.concatenate(vals, axis=actual_axis))
     first = sp_inputs[0] if sp_inputs else None
     indices = first.indices if isinstance(first, SparseTensor) else None
-    return SparseTensor(indices, _wrap_tensor(res), list(res.shape))
+    return SparseTensor(indices, _wrap_tensor(res), list(_int_shape(res)))
 
 
 def split(
@@ -319,8 +326,8 @@ def to_dense(
             strides: list[int] = [1] * len(shape_list)
             for d in range(len(shape_list) - 2, -1, -1):
                 strides[d] = strides[d + 1] * shape_list[d + 1]
-            for coord, v in zip(coords, vals):
-                flat_idx = sum(c * s for c, s in zip(coord, strides))
+            for coord, v in zip(coords, vals, strict=False):
+                flat_idx = sum(c * s for c, s in zip(coord, strides, strict=False))
                 flat[flat_idx] = v
             return _wrap_tensor(_k_ops.reshape(_to_tensor(flat), tuple(shape_list)))
         return _wrap_tensor(_to_tensor(sp_input.values))
@@ -559,7 +566,7 @@ def fill_empty_rows(
     vals = _to_scalar_list(sp.values)
     present_rows = {c[0] for c in coords if c}
     empty_ind: list[bool] = []
-    paired = list(zip(coords, vals))
+    paired = list(zip(coords, vals, strict=False))
     for r in range(nrows):
         is_emp = r not in present_rows
         empty_ind.append(is_emp)
@@ -623,7 +630,7 @@ def mask(
     vals = _to_scalar_list(sp.values)
     kept_c: list[list[int]] = []
     kept_v: list[float] = []
-    for c, v in zip(coords, vals):
+    for c, v in zip(coords, vals, strict=False):
         if not c or c[0] not in masked_set:
             kept_c.append(c)
             kept_v.append(v)
@@ -747,7 +754,7 @@ def reorder(
     sp = sp_input if isinstance(sp_input, SparseTensor) else from_dense(sp_input)
     coords = _to_coord_list(sp.indices)
     vals = _to_scalar_list(sp.values)
-    paired = sorted(zip(coords, vals), key=lambda item: item[0])
+    paired = sorted(zip(coords, vals, strict=False), key=lambda item: item[0])
     return SparseTensor(
         indices=[p[0] for p in paired],
         values=Tensor([p[1] for p in paired], dtype=sp.dtype),
@@ -827,8 +834,8 @@ def retain(
     )
     coords = _to_coord_list(sp.indices)
     vals = _to_scalar_list(sp.values)
-    out_c = [c for c, keep in zip(coords, mask_bools) if keep]
-    out_v = [v for v, keep in zip(vals, mask_bools) if keep]
+    out_c = [c for c, keep in zip(coords, mask_bools, strict=False) if keep]
+    out_v = [v for v, keep in zip(vals, mask_bools, strict=False) if keep]
     return SparseTensor(
         indices=out_c,
         values=Tensor(out_v, dtype=sp.dtype),
@@ -858,21 +865,22 @@ def _sparse_segment_reduce(
     seg_list = _to_int_list(segment_ids)
     num_segs = max(seg_list) + 1 if seg_list else 0
     gathered = _k_ops.take(t_data, _to_tensor(idx_list, dtype=msc_core.DType.Int32), axis=0)
+    t_data_shape = _int_shape(t_data)
     rows: list[msc_core.Tensor] = []
     for s_id in range(num_segs):
         pos = [i for i, seg in enumerate(seg_list) if seg == s_id]
         if not pos:
-            rows.append(_ops.zeros((1, *t_data.shape[1:]), dtype=t_data.dtype))
+            rows.append(_ops.zeros((1, *t_data_shape[1:]), dtype=t_data.dtype))
             continue
         seg_slice = _k_ops.take(gathered, _to_tensor(pos, dtype=msc_core.DType.Int32), axis=0)
-        summed = _k_ops.sum(seg_slice, axis=0, keepdims=True)
+        summed = _to_tensor(_k_ops.sum(seg_slice, axis=0, keepdims=True))
         if mode == "mean":
             summed = _ops.divide(summed, _to_tensor(float(len(pos)), dtype=t_data.dtype))
         elif mode == "sqrt_n":
             summed = _ops.divide(summed, _to_tensor(math.sqrt(float(len(pos))), dtype=t_data.dtype))
         rows.append(summed)
     if not rows:
-        return _wrap_tensor(_ops.zeros((0, *t_data.shape[1:]), dtype=t_data.dtype))
+        return _wrap_tensor(_ops.zeros((0, *t_data_shape[1:]), dtype=t_data.dtype))
     return _wrap_tensor(_k_ops.concatenate(rows, axis=0))
 
 
@@ -970,7 +978,7 @@ def slice(
     vals = _to_scalar_list(sp.values)
     out_c: list[list[int]] = []
     out_v: list[float] = []
-    for c, v in zip(coords, vals):
+    for c, v in zip(coords, vals, strict=False):
         if all(st_list[d] <= c[d] < st_list[d] + sz_list[d] for d in range(len(st_list))):
             out_c.append([c[d] - st_list[d] for d in range(len(st_list))])
             out_v.append(v)
@@ -1007,7 +1015,7 @@ def softmax(
         max_v = max(vals[i] for i in member_idxs)
         exps = [math.exp(vals[i] - max_v) for i in member_idxs]
         sum_e = sum(exps)
-        for i, e_val in zip(member_idxs, exps):
+        for i, e_val in zip(member_idxs, exps, strict=False):
             out_vals[i] = e_val / sum_e
     return SparseTensor(
         indices=coords,
@@ -1037,7 +1045,7 @@ def to_indicator(
     nrows = shape_l[0] if shape_l else 1
     v_size = max(1, int(vocab_size))
     grid = [[False] * v_size for _ in range(nrows)]
-    for c, v in zip(_to_coord_list(sp.indices), _to_scalar_list(sp.values)):
+    for c, v in zip(_to_coord_list(sp.indices), _to_scalar_list(sp.values), strict=False):
         r_idx = c[0] % nrows
         col_id = int(v) % v_size
         grid[r_idx][col_id] = True

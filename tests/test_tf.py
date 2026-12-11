@@ -116,7 +116,6 @@ def test_tensor_magic_methods_eager() -> None:
     assert bool(Tensor(True))
     assert bool(Tensor(1))
     assert not bool(Tensor(0))
-    assert Tensor(1).__nonzero__()
 
 
 def test_tensor_magic_methods_traced() -> None:

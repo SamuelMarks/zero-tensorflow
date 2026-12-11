@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import TypeAlias
 
 from zero_tensorflow._typing import TensorOperand
-
-from typing_extensions import TypeAlias
 
 __all__ = [
     "LogicalDevice",

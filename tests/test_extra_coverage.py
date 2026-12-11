@@ -43,7 +43,6 @@ def test_tensor_numpy_and_comparisons() -> None:
 
     assert bool(Tensor(1.0)) is True
     assert bool(Tensor(0.0)) is False
-    assert Tensor(1.0).__nonzero__() is True
     with pytest.raises(ValueError, match="ambiguous"):
         bool(t1)
 

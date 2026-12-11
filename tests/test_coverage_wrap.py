@@ -40,7 +40,7 @@ def test_wrap_and_to_tensor_branches() -> None:
 
     t_none = Tensor(None)
     assert t_none.shape == ()
-    assert t_none.dtype is None
+    assert t_none.dtype == DType.Float32
     assert t_none.numpy() is None
     assert t_none.tolist() is None
 

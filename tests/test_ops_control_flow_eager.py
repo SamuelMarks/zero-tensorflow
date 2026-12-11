@@ -5,14 +5,14 @@ from __future__ import annotations
 from zero_tensorflow import Tensor as ZTensor
 
 from ml_switcheroo_compiler.core import config
-from ml_switcheroo_compiler.core.tensor import Tensor, as_tensor_obj
+from ml_switcheroo_compiler.core.tensor import Tensor, ensure_tensor
 from ml_switcheroo_compiler.ops import control_flow
 
 
 def test_control_flow_eager() -> None:
     """Verify eager execution of `cond`, `while_loop`, `scan`, `vmap`, `pmap`, and `stop_gradient`."""
     config.eager_mode = True
-    x = as_tensor_obj(ZTensor([[1.0, 2.0], [3.0, 4.0]])._tensor)
+    x = ensure_tensor(ZTensor([[1.0, 2.0], [3.0, 4.0]])._tensor)
 
     def true_fn() -> Tensor:
         """Return `x` for the true branch.
@@ -30,8 +30,8 @@ def test_control_flow_eager() -> None:
         """
         return x
 
-    res_true = control_flow.cond(as_tensor_obj(ZTensor(True)._tensor), true_fn, false_fn)
-    res_false = control_flow.cond(as_tensor_obj(ZTensor(False)._tensor), true_fn, false_fn)
+    res_true = control_flow.cond(ensure_tensor(ZTensor(True)._tensor), true_fn, false_fn)
+    res_false = control_flow.cond(ensure_tensor(ZTensor(False)._tensor), true_fn, false_fn)
     assert res_true is x
     assert res_false is x
     ctr = [0]
@@ -47,7 +47,7 @@ def test_control_flow_eager() -> None:
         """
         del val
         ctr[0] += 1
-        return as_tensor_obj(ZTensor(ctr[0] < 2)._tensor)
+        return ensure_tensor(ZTensor(ctr[0] < 2)._tensor)
 
     def body_fn(val: Tensor) -> Tensor:
         """Return loop state `val`.
@@ -76,7 +76,7 @@ def test_control_flow_eager() -> None:
         del xs
         return (c, 1.0)
 
-    empty_x = as_tensor_obj(ZTensor([])._tensor)
+    empty_x = ensure_tensor(ZTensor([])._tensor)
     control_flow.scan(scan_fn_empty, x, empty_x)
 
     def vmap_fn(val: Tensor) -> Tensor:

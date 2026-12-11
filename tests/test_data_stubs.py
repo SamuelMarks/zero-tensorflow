@@ -291,7 +291,11 @@ def test_experimental_transformations(tmp_path: Path) -> None:
         """Dataset raising ValueError on its second element."""
 
         def _generator(self) -> Iterator[tf_data.DatasetElement]:
-            """Yield 1, then raise ValueError."""
+            """Yield 1, then raise ValueError.
+
+            Yields:
+                tf_data.DatasetElement: Integer `1` before raising.
+            """
             yield 1
             raise ValueError("bad generator")
 

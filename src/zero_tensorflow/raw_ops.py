@@ -644,7 +644,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.AdjustContrast` operation.
 
         Args:
@@ -692,7 +692,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.AdjustHue` operation.
 
         Args:
@@ -715,7 +715,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.AdjustSaturation` operation.
 
         Args:
@@ -797,7 +797,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.AllToAll` operation.
 
         Args:
@@ -1154,7 +1154,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Any` operation.
 
         Args:
@@ -2104,7 +2104,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Assign` operation.
 
         Args:
@@ -2130,7 +2130,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.AssignAdd` operation.
 
         Args:
@@ -2178,7 +2178,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.AssignSub` operation.
 
         Args:
@@ -2499,7 +2499,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.AvgPool3D` operation.
 
         Args:
@@ -5329,7 +5329,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.BroadcastTo` operation.
 
         Args:
@@ -5918,7 +5918,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.CheckPinned` operation.
 
         Args:
@@ -7293,7 +7293,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> Tensor | None:
         """Execute `raw_ops.Conv2D` operation.
 
         Args:
@@ -7542,7 +7542,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Conv3D` operation.
 
         Args:
@@ -7757,7 +7757,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.ConvertToListOfSparseCoreCooTensors` operation.
 
         Args:
@@ -7815,7 +7815,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.ConvertToSparseCoreCsrWrappedCooTensor` operation.
 
         Args:
@@ -8043,7 +8043,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.CropAndResize` operation.
 
         Args:
@@ -10026,7 +10026,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.DecodeJxl` operation.
 
         Args:
@@ -10197,7 +10197,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.DecodeWebP` operation.
 
         Args:
@@ -11174,7 +11174,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.DrawBoundingBoxes` operation.
 
         Args:
@@ -11514,7 +11514,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Einsum` operation.
 
         Args:
@@ -15290,7 +15290,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Gather` operation.
 
         Args:
@@ -15765,7 +15765,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.GetStatsFromListOfSparseCoreCooTensors` operation.
 
         Args:
@@ -15835,7 +15835,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.GlobalShuffleDataset` operation.
 
         Args:
@@ -16392,7 +16392,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> Tensor | None:
         """Execute `raw_ops.Identity` operation.
 
         Args:
@@ -16833,7 +16833,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.IndexFlatMapDataset` operation.
 
         Args:
@@ -17325,7 +17325,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Invert` operation.
 
         Args:
@@ -17635,7 +17635,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.IteratorGetModelProto` operation.
 
         Args:
@@ -20652,7 +20652,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.MaxPool3D` operation.
 
         Args:
@@ -21016,7 +21016,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> Tensor | None:
         """Execute `raw_ops.Maximum` operation.
 
         Args:
@@ -21040,7 +21040,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> Tensor | None:
         """Execute `raw_ops.Mean` operation.
 
         Args:
@@ -21211,7 +21211,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> Tensor | None:
         """Execute `raw_ops.Minimum` operation.
 
         Args:
@@ -22088,7 +22088,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.NonMaxSuppression` operation.
 
         Args:
@@ -24395,7 +24395,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.PopulationCount` operation.
 
         Args:
@@ -27550,7 +27550,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.RaggedGather` operation.
 
         Args:
@@ -27585,7 +27585,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.RaggedRange` operation.
 
         Args:
@@ -27763,7 +27763,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.RandomCrop` operation.
 
         Args:
@@ -29637,7 +29637,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.ResizeBicubic` operation.
 
         Args:
@@ -29691,7 +29691,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.ResizeBilinear` operation.
 
         Args:
@@ -32264,7 +32264,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Roll` operation.
 
         Args:
@@ -32788,7 +32788,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.ScatterAdd` operation.
 
         Args:
@@ -32842,7 +32842,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.ScatterMax` operation.
 
         Args:
@@ -32869,7 +32869,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.ScatterMin` operation.
 
         Args:
@@ -32896,7 +32896,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.ScatterMul` operation.
 
         Args:
@@ -33588,7 +33588,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Select` operation.
 
         Args:
@@ -34870,7 +34870,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SobolSample` operation.
 
         Args:
@@ -35037,7 +35037,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SortListOfSparseCoreCooTensors` operation.
 
         Args:
@@ -35232,7 +35232,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseAdd` operation.
 
         Args:
@@ -35775,7 +35775,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseBincount` operation.
 
         Args:
@@ -35957,7 +35957,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseCrossHashed` operation.
 
         Args:
@@ -36108,7 +36108,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseFillEmptyRows` operation.
 
         Args:
@@ -36483,7 +36483,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseReduceMax` operation.
 
         Args:
@@ -36541,7 +36541,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseReduceSum` operation.
 
         Args:
@@ -36597,7 +36597,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseReorder` operation.
 
         Args:
@@ -36622,7 +36622,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseReshape` operation.
 
         Args:
@@ -36648,7 +36648,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseSegmentMean` operation.
 
         Args:
@@ -36758,7 +36758,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseSegmentSqrtN` operation.
 
         Args:
@@ -36868,7 +36868,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseSegmentSum` operation.
 
         Args:
@@ -36979,7 +36979,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseSlice` operation.
 
         Args:
@@ -37033,7 +37033,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.SparseSoftmax` operation.
 
         Args:
@@ -37386,7 +37386,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Split` operation.
 
         Args:
@@ -37554,7 +37554,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Squeeze` operation.
 
         Args:
@@ -37577,7 +37577,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Stack` operation.
 
         Args:
@@ -39210,7 +39210,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | TensorOperand:
+    ) -> Tensor | None:
         """Execute `raw_ops.StringLength` operation.
 
         Args:
@@ -39241,7 +39241,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | TensorOperand:
+    ) -> Tensor | None:
         """Execute `raw_ops.StringLower` operation.
 
         Args:
@@ -39368,7 +39368,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | TensorOperand:
+    ) -> Tensor | None:
         """Execute `raw_ops.StringStrip` operation.
 
         Args:
@@ -39490,7 +39490,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | TensorOperand:
+    ) -> Tensor | None:
         """Execute `raw_ops.StringUpper` operation.
 
         Args:
@@ -39572,7 +39572,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> Tensor | None:
         """Execute `raw_ops.Sum` operation.
 
         Args:
@@ -39893,7 +39893,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.TPUDummyInput` operation.
 
         Args:
@@ -40789,7 +40789,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.TensorArrayRead` operation.
 
         Args:
@@ -41211,7 +41211,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.TensorArrayWrite` operation.
 
         Args:
@@ -42040,7 +42040,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.TensorScatterUpdate` operation.
 
         Args:
@@ -42374,7 +42374,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.Tile` operation.
 
         Args:
@@ -42461,7 +42461,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.TopK` operation.
 
         Args:
@@ -44072,7 +44072,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.WeightedFlatMapDataset` operation.
 
         Args:
@@ -44887,7 +44887,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulCustomCombinerOnTcGradWithAdagradAndCsrInput` operation.
 
         Args:
@@ -44982,7 +44982,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulCustomCombinerOnTcGradWithAdagradMomentumAndCsrInput` operation.
 
         Args:
@@ -45088,7 +45088,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulCustomCombinerOnTcGradWithAdamAndCsrInput` operation.
 
         Args:
@@ -45185,7 +45185,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulCustomCombinerOnTcGradWithCsrInput` operation.
 
         Args:
@@ -45276,7 +45276,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulCustomCombinerOnTcGradWithFtrlAndCsrInput` operation.
 
         Args:
@@ -45376,7 +45376,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulCustomCombinerOnTcGradWithSgdAndCsrInput` operation.
 
         Args:
@@ -45457,7 +45457,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulCustomCombinerOnTcWithCsrInput` operation.
 
         Args:
@@ -45589,7 +45589,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulGradWithAdagradAndStaticBufferSize` operation.
 
         Args:
@@ -45743,7 +45743,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulGradWithAdagradMomentumAndStaticBufferSize` operation.
 
         Args:
@@ -45905,7 +45905,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulGradWithAdamAndStaticBufferSize` operation.
 
         Args:
@@ -45979,7 +45979,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulGradWithCsrInput` operation.
 
         Args:
@@ -46125,7 +46125,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulGradWithFtrlAndStaticBufferSize` operation.
 
         Args:
@@ -46263,7 +46263,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulGradWithSgdAndStaticBufferSize` operation.
 
         Args:
@@ -46387,7 +46387,7 @@ class raw_ops:
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
-    ) -> Tensor | Sequence[Tensor | TensorOperand] | TensorOperand:
+    ) -> None:
         """Execute `raw_ops.XlaSparseDenseMatmulWithStaticBufferSize` operation.
 
         Args:
