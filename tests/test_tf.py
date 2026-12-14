@@ -5,7 +5,24 @@ from __future__ import annotations
 import math as py_math
 
 import zero_tensorflow as tf
-from zero_tensorflow import GradientTape, Tensor, Variable, data, debugging, function, math
+from zero_tensorflow import (
+    GradientTape,
+    Tensor,
+    Variable,
+    __version__,
+    data,
+    debugging,
+    function,
+    math,
+)
+
+
+def test_version() -> None:
+    """Verify package `__version__` matches implemented TensorFlow version `2.21.0`."""
+    assert __version__ == "2.21.0"
+    assert tf.__version__ == "2.21.0"
+    assert __version__ == tf.version.VERSION
+    assert f"v{__version__}" == tf.version.GIT_VERSION
 
 
 def test_variable() -> None:

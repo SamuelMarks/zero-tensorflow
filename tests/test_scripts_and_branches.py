@@ -905,16 +905,36 @@ def test_scripts_update_badges(tmp_path: Path) -> None:
 
 
 def test_ci_workflow_configuration() -> None:
-    """Verify CI workflow, pre-commit hooks, and dev setup scripts enforce ecosystem invariants."""
+    """Verify CI workflow, requirements externalisation, dynamic versioning, and dev setup invariants."""
     repo_root = Path(__file__).resolve().parent.parent
-    ci_yml = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    workflows_dir = repo_root / ".github" / "workflows"
+    assert [p.name for p in workflows_dir.iterdir()] == ["ci.yml"]
+
+    ci_yml = (workflows_dir / "ci.yml").read_text(encoding="utf-8")
     assert "UV_DYNAMIC_VERSIONING_BYPASS" in ci_yml
     assert "PDM_BUILD_SCM_VERSION" in ci_yml
     assert "path: ../" not in ci_yml
     assert "--cov-report=json" in ci_yml
-    assert "ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" in ci_yml
-    assert "ml_switcheroo_ir-0.0.9-py3-none-any.whl" in ci_yml
-    assert "ml_switcheroo_compiler-0.0.4-py3-none-any.whl" in ci_yml
+    assert "tags: [ 'v*' ]" in ci_yml
+    assert "startsWith(github.ref, 'refs/tags/v')" in ci_yml
+    assert "dist/*-py3-none-any.whl" in ci_yml
+    assert "gh release" in ci_yml
+
+    req_runtime = (repo_root / "requirements.txt").read_text(encoding="utf-8")
+    assert "ml_switcheroo_ir-0.0.9-py3-none-any.whl" in req_runtime
+    assert "ml_switcheroo_compiler-0.0.4-py3-none-any.whl" in req_runtime
+    assert "zero-keras" in req_runtime
+
+    req_test = (repo_root / "requirements-test.txt").read_text(encoding="utf-8")
+    assert "ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" in req_test
+    assert "pytest" in req_test
+
+    req_dev = (repo_root / "requirements-dev.txt").read_text(encoding="utf-8")
+    assert "-r requirements-test.txt" in req_dev
+    assert "build" in req_dev
+    assert "mypy" in req_dev
+    assert "ruff" in req_dev
+    assert "interrogate" in req_dev
 
     pre_commit = (repo_root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
     assert "--cov-report=json" in pre_commit
@@ -923,12 +943,15 @@ def test_ci_workflow_configuration() -> None:
     setup_sh = (repo_root / "setup_dev_env.sh").read_text(encoding="utf-8")
     assert "UV_DYNAMIC_VERSIONING_BYPASS" in setup_sh
     assert "PDM_BUILD_SCM_VERSION" in setup_sh
-    assert "ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" in setup_sh
-    assert "ml_switcheroo_ir-0.0.9-py3-none-any.whl" in setup_sh
-    assert "ml_switcheroo_compiler-0.0.4-py3-none-any.whl" in setup_sh
+    assert "requirements.txt" in setup_sh
+    assert "requirements-dev.txt" in setup_sh
 
     pyproject = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     assert 'requires-python = ">=3.10"' in pyproject
+    assert 'dynamic = ["version", "dependencies", "optional-dependencies"]' in pyproject
+    assert "[tool.hatch.version]" in pyproject
+    assert 'path = "src/zero_tensorflow/__init__.py"' in pyproject
+    assert "[tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]" in pyproject
 
 
 def test_lint_typing_entrypoint() -> None:

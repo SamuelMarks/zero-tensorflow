@@ -356,6 +356,8 @@ int64: DType = DType.Int64
 uint8: DType = DType.UInt8
 bool: DType = DType.Bool
 
+__version__: str = "2.21.0"
+
 __all__ = [
     "AggregationMethod",
     "Assert",
@@ -384,6 +386,7 @@ __all__ = [
     "Variable",
     "VariableAggregation",
     "VariableSynchronization",
+    "__version__",
     "abs",
     "acos",
     "acosh",

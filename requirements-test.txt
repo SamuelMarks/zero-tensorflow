@@ -1,8 +1,4 @@
-build
 pytest
 pytest-cov
 pytest-json-report
-mypy>=1.10.0
-interrogate>=1.7.0
-ruff>=0.4.4
 ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl

@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [ master ]
+    branches: [ master, main ]
+    tags: [ 'v*' ]
   pull_request:
-    branches: [ master ]
+    branches: [ master, main ]
 
 permissions:
   contents: write
@@ -31,13 +32,8 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install build pytest pytest-cov ruff mypy interrogate
-        pip install "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl"
-        pip install "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.9/ml_switcheroo_ir-0.0.9-py3-none-any.whl"
-        pip install "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl"
-        pip install -r requirements-test.txt
         pip install -e ../zero-keras
-        pip install -e .
+        pip install -e ".[dev]"
 
     - name: Lint and Format Check (Ruff)
       run: |
@@ -71,5 +67,19 @@ jobs:
     - name: Verify README Coverage Badges
       run: python3 scripts/update_badges.py --enforce
 
-    - name: Build Package
-      run: python -m build
+    - name: Build Universal Wheel
+      run: |
+        rm -rf dist
+        python -m build
+        ls -la dist/*-py3-none-any.whl
+
+    - name: Upload Universal Wheel to GitHub Release
+      if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+          gh release upload "${GITHUB_REF_NAME}" dist/*-py3-none-any.whl --clobber
+        else
+          gh release create "${GITHUB_REF_NAME}" dist/*-py3-none-any.whl --title "${GITHUB_REF_NAME}" --generate-notes
+        fi

@@ -4,28 +4,26 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zero-tensorflow"
-version = "2.20.0"
 description = "Zero-dependency pure Python implementation of the TensorFlow API surface."
 authors = [{ name = "Samuel Marks" }]
 license = { text = "Apache-2.0 OR MIT" }
 readme = "README.md"
 requires-python = ">=3.10"
-dynamic = ["dependencies"]
+dynamic = ["version", "dependencies", "optional-dependencies"]
 
-[project.optional-dependencies]
-test = [
-    "build",
-    "pytest",
-    "pytest-cov",
-    "pytest-json-report",
-    "mypy>=1.10.0",
-    "interrogate>=1.7.0",
-    "ruff>=0.4.4",
-    "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl",
-]
+[tool.hatch.version]
+path = "src/zero_tensorflow/__init__.py"
+pattern = '''^__version__(?:\s*:\s*str)?\s*=\s*["'](?P<version>[^"']+)["']'''
 
 [tool.hatch.metadata.hooks.requirements_txt]
 files = ["requirements.txt"]
+
+[tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]
+dev = ["requirements-test.txt", "requirements-dev.txt"]
+test = ["requirements-test.txt"]
+
+[tool.hatch.build.targets.sdist]
+artifacts = ["requirements*.txt"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/zero_tensorflow"]
