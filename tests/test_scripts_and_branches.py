@@ -914,6 +914,7 @@ def test_ci_workflow_configuration() -> None:
     assert "UV_DYNAMIC_VERSIONING_BYPASS" in ci_yml
     assert "PDM_BUILD_SCM_VERSION" in ci_yml
     assert "path: ../" not in ci_yml
+    assert "../zero-keras" not in ci_yml
     assert "--cov-report=json" in ci_yml
     assert "tags: [ 'v*' ]" in ci_yml
     assert "startsWith(github.ref, 'refs/tags/v')" in ci_yml
@@ -921,9 +922,15 @@ def test_ci_workflow_configuration() -> None:
     assert "gh release" in ci_yml
 
     req_runtime = (repo_root / "requirements.txt").read_text(encoding="utf-8")
+    req_runtime_lines = [line.strip() for line in req_runtime.splitlines() if line.strip()]
+    assert len(req_runtime_lines) == 3
     assert "ml_switcheroo_ir-0.0.9-py3-none-any.whl" in req_runtime
     assert "ml_switcheroo_compiler-0.0.4-py3-none-any.whl" in req_runtime
-    assert "zero-keras" in req_runtime
+    assert (
+        "zero-keras @ "
+        "https://github.com/SamuelMarks/zero-keras/releases/download/v3.15.1/"
+        "zero_keras-3.15.1-py3-none-any.whl"
+    ) in req_runtime
 
     req_test = (repo_root / "requirements-test.txt").read_text(encoding="utf-8")
     assert "ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" in req_test
@@ -943,6 +950,7 @@ def test_ci_workflow_configuration() -> None:
     setup_sh = (repo_root / "setup_dev_env.sh").read_text(encoding="utf-8")
     assert "UV_DYNAMIC_VERSIONING_BYPASS" in setup_sh
     assert "PDM_BUILD_SCM_VERSION" in setup_sh
+    assert "../zero-keras" not in setup_sh
     assert "requirements.txt" in setup_sh
     assert "requirements-dev.txt" in setup_sh
 
@@ -952,6 +960,8 @@ def test_ci_workflow_configuration() -> None:
     assert "[tool.hatch.version]" in pyproject
     assert 'path = "src/zero_tensorflow/__init__.py"' in pyproject
     assert "[tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]" in pyproject
+    assert "[tool.uv.sources]" not in pyproject
+    assert "../zero-keras" not in pyproject
 
 
 def test_lint_typing_entrypoint() -> None:

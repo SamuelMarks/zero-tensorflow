@@ -498,7 +498,7 @@ def check_snapshot_minimum_compliance(
     """Validate API existence and signatures against `ml-ecosystem-snapshots` (`v0.0.9`).
 
     Verifies both all `1,994` non-Keras `tf.*` endpoints and that `tf.keras` delegates
-    directly to `../zero-keras` (resolving all `259` `tf.keras.*` endpoints).
+    directly to `zero-keras` (`v3.15.1`) (resolving all `259` `tf.keras.*` endpoints).
 
     Args:
         ztf_obj: `zero_tensorflow` root module to validate.

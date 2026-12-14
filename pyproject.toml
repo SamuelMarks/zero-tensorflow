@@ -118,6 +118,3 @@ color = true
 
 [tool.hatch.metadata]
 allow-direct-references = true
-
-[tool.uv.sources]
-zero-keras = { path = "../zero-keras", editable = true }
