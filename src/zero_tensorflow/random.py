@@ -8,13 +8,16 @@ import random as _pyrandom
 import time
 from collections.abc import Sequence
 
-from zero_tensorflow._typing import DTypeLike, ShapeLike, TensorOperand
+from zero_tensorflow._typing import DTypeLike, ShapeLike, TensorOperand, as_operand
 from zero_tensorflow.core_tensor import Tensor, Variable, _to_tensor, _wrap_tensor, to_dtype
 from zero_tensorflow.dtypes import DType
 
 import ml_switcheroo_compiler.core as msc_core
 import ml_switcheroo_compiler.ops as msc_ops
+import ml_switcheroo_compiler.ops.random_stateless as msc_random_stateless
+import zero_keras.ops as _zk_ops
 import zero_keras.random as zk_random
+from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from zero_keras.utils import set_random_seed as _zk_set_random_seed
 
 __all__ = [
@@ -76,6 +79,212 @@ def _extract_seed(seed: int | Sequence[int] | None) -> int | None:
     return None
 
 
+def _extract_tensor_scalar_int(val: Tensor) -> int:
+    """Extract the leading integer scalar from an eager `Tensor` without `.tolist()`.
+
+    Args:
+        val: Input `Tensor`.
+
+    Returns:
+        int: Leading scalar integer value (or `0` when symbolic or empty).
+    """
+    if _tracer.is_tracing:
+        return 0
+    flat = _zk_ops.ravel(_to_tensor(val))
+    sh = flat.shape or ()
+    count = int(sh[0]) if len(sh) > 0 and isinstance(sh[0], int) else 0
+    return int(float(_zk_ops.get_item(flat, 0).item())) if count > 0 else 0
+
+
+def _normalize_rng_shape(shape: ShapeLike | Tensor) -> tuple[int, ...]:
+    """Normalize a `ShapeLike` argument into a concrete integer dimension tuple.
+
+    Args:
+        shape: Integer, `Tensor`, or sequence of dimensions.
+
+    Returns:
+        tuple[int, ...]: Concrete dimension tuple.
+    """
+    if isinstance(shape, int) and not isinstance(shape, builtins.bool):
+        return (int(shape),)
+    if isinstance(shape, Tensor):
+        if _tracer.is_tracing:
+            return ()
+        flat = _zk_ops.ravel(_to_tensor(shape))
+        sh = flat.shape or ()
+        count = int(sh[0]) if len(sh) > 0 and isinstance(sh[0], int) else 0
+        return tuple(int(float(_zk_ops.get_item(flat, idx).item())) for idx in range(count))
+    if isinstance(shape, Sequence):
+        return tuple(1 if d is None else int(d) for d in shape)
+    return (1,)
+
+
+def _seed_tensor_and_int(
+    seed: int | Sequence[int] | Tensor | None,
+) -> tuple[msc_core.Tensor, int | None]:
+    """Build a 2-element `int64` compiler seed `Tensor` and optional eager integer seed.
+
+    Args:
+        seed: Scalar integer, sequence of integers, `Tensor`, or `None`.
+
+    Returns:
+        tuple[msc_core.Tensor, int | None]: `(seed_tensor, seed_int)`.
+    """
+    if isinstance(seed, Tensor):
+        s_int_t = _extract_tensor_scalar_int(seed)
+        return (_to_tensor(seed, dtype=DType.Int64), s_int_t)
+    s_int = _extract_seed(seed)
+    pair: list[int] = (
+        [int(seed[0]), int(seed[1])]
+        if isinstance(seed, Sequence) and len(seed) >= 2
+        else [s_int if s_int is not None else 0, 0]
+    )
+    return (_to_tensor(pair, dtype=DType.Int64), s_int)
+
+
+def _draw_uniform(
+    shape: ShapeLike | Tensor,
+    minval: float,
+    maxval: float,
+    dtype: DTypeLike,
+    seed_tensor: msc_core.Tensor,
+    seed_int: int | None,
+) -> Tensor:
+    """Sample a uniform tensor via `ml_switcheroo_compiler` IR ops in eager and traced modes.
+
+    Args:
+        shape: Target output shape.
+        minval: Lower uniform interval bound.
+        maxval: Upper uniform interval bound.
+        dtype: Desired output dtype (`None` defaults to `float32`).
+        seed_tensor: Stateless 2-element `int64` seed tensor.
+        seed_int: Optional resolved integer seed for eager execution.
+
+    Returns:
+        Tensor: Sampled uniform `Tensor`.
+    """
+    target_dt = to_dtype(dtype)
+    shape_tup = _normalize_rng_shape(shape)
+    eff_shape = shape_tup or (1,)
+    is_int = target_dt in (
+        DType.Int8,
+        DType.Int16,
+        DType.Int32,
+        DType.Int64,
+        DType.UInt8,
+        DType.UInt16,
+        DType.UInt32,
+        DType.UInt64,
+    )
+    compute_dt = "float64" if target_dt == DType.Float64 else "float32"
+    if _tracer.is_tracing:
+        raw_val = msc_random_stateless.stateless_random_uniform(
+            eff_shape,
+            seed_tensor,
+            float(minval),
+            float(maxval),
+            compute_dt,
+        )
+        res = _to_tensor(_wrap_tensor(as_operand(raw_val)))
+    else:
+        if seed_int is not None:
+            msc_ops.manual_seed(seed_int)
+        u = msc_ops.rand(*eff_shape)
+        res = msc_ops.add(msc_ops.multiply(u, float(maxval) - float(minval)), float(minval))
+    if not shape_tup:
+        res = _to_tensor(_zk_ops.reshape(res, ()))
+    if is_int:
+        res = _to_tensor(_zk_ops.cast(msc_ops.floor(res), target_dt.value))
+    elif target_dt != DType.Float32:
+        res = _to_tensor(_zk_ops.cast(res, target_dt.value))
+    return _wrap_tensor(res)
+
+
+def _draw_normal(
+    shape: ShapeLike | Tensor,
+    mean: float,
+    stddev: float,
+    dtype: DTypeLike,
+    seed_tensor: msc_core.Tensor,
+    seed_int: int | None,
+) -> Tensor:
+    """Sample a normal tensor via `ml_switcheroo_compiler` IR ops in eager and traced modes.
+
+    Args:
+        shape: Target output shape.
+        mean: Normal distribution mean.
+        stddev: Normal distribution standard deviation.
+        dtype: Desired output dtype (`None` defaults to `float32`).
+        seed_tensor: Stateless 2-element `int64` seed tensor.
+        seed_int: Optional resolved integer seed for eager execution.
+
+    Returns:
+        Tensor: Sampled normal `Tensor`.
+    """
+    target_dt = to_dtype(dtype)
+    shape_tup = _normalize_rng_shape(shape)
+    eff_shape = shape_tup or (1,)
+    compute_dt = "float64" if target_dt == DType.Float64 else "float32"
+    if _tracer.is_tracing:
+        raw_val = msc_random_stateless.stateless_random_normal(
+            eff_shape,
+            seed_tensor,
+            float(mean),
+            float(stddev),
+            compute_dt,
+        )
+        res = _to_tensor(_wrap_tensor(as_operand(raw_val)))
+    else:
+        if seed_int is not None:
+            msc_ops.manual_seed(seed_int)
+        z = msc_ops.randn(*eff_shape)
+        res = msc_ops.add(msc_ops.multiply(z, float(stddev)), float(mean))
+    if not shape_tup:
+        res = _to_tensor(_zk_ops.reshape(res, ()))
+    if target_dt != DType.Float32:
+        res = _to_tensor(_zk_ops.cast(res, target_dt.value))
+    return _wrap_tensor(res)
+
+
+def _draw_truncated_normal(
+    shape: ShapeLike | Tensor,
+    mean: float,
+    stddev: float,
+    dtype: DTypeLike,
+    seed_tensor: msc_core.Tensor,
+) -> Tensor:
+    """Sample a truncated normal tensor via `stateless_parameterized_truncated_normal`.
+
+    Args:
+        shape: Target output shape.
+        mean: Truncated normal distribution mean.
+        stddev: Standard deviation prior to 2-sigma truncation.
+        dtype: Desired output dtype (`None` defaults to `float32`).
+        seed_tensor: Stateless 2-element `int64` seed tensor.
+
+    Returns:
+        Tensor: Sampled truncated normal `Tensor`.
+    """
+    target_dt = to_dtype(dtype)
+    shape_tup = _normalize_rng_shape(shape)
+    eff_shape = shape_tup or (1,)
+    cfg = msc_random_stateless.RandomGenerationConfig(
+        means=float(mean),
+        stddevs=float(stddev),
+        minvals=-2.0,
+        maxvals=2.0,
+    )
+    raw_val = msc_random_stateless.stateless_parameterized_truncated_normal(
+        eff_shape,
+        seed_tensor,
+        cfg,
+    )
+    res = _to_tensor(_zk_ops.cast(_to_tensor(_wrap_tensor(as_operand(raw_val))), target_dt.value))
+    if not shape_tup:
+        res = _to_tensor(_zk_ops.reshape(res, ()))
+    return _wrap_tensor(res)
+
+
 def set_seed(seed: int) -> None:
     """Set the global random seed across Python, `zero_keras`, and compiler PRNGs.
 
@@ -109,18 +318,26 @@ class Generator:
         return self._state_var
 
     def _next_seed(self) -> int:
-        """Advance generator state `Variable` and return next step seed.
+        """Advance generator state `Variable` without `.tolist()` and return next step seed.
 
         Returns:
             int: Next step seed.
         """
-        base = self._seed if self._seed is not None else 0
+        if _tracer.is_tracing:
+            base_tr = self._seed if self._seed is not None else 0
+            self._seed = (base_tr * 1664525 + 1013904223) & 0x7FFFFFFF
+            delta = _to_tensor([1664525, 1], dtype=DType.Int64)
+            self._state_var.assign(_wrap_tensor(msc_ops.add(_to_tensor(self._state_var), delta)))
+            return self._seed
+
+        flat = _zk_ops.ravel(_to_tensor(self._state_var))
+        sh = flat.shape or ()
+        count = int(sh[0]) if len(sh) > 0 and isinstance(sh[0], int) else 0
+        s0 = int(float(_zk_ops.get_item(flat, 0).item())) if count >= 1 else 0
+        s1 = int(float(_zk_ops.get_item(flat, 1).item())) if count >= 2 else 0
+        base = self._seed if self._seed is not None else s0
         self._seed = (base * 1664525 + 1013904223) & 0x7FFFFFFF
-        raw_st = self._state_var.tolist()
-        counter = (
-            (int(raw_st[1]) + 1) if isinstance(raw_st, builtins.list) and len(raw_st) >= 2 else 1
-        )
-        self._state_var.assign([self._seed, counter])
+        self._state_var.assign([self._seed, s1 + 1])
         return self._seed
 
     @classmethod
@@ -168,8 +385,11 @@ class Generator:
             Generator: Configured `Generator` instance.
         """
         del counter, alg
-        raw_k = key.tolist() if isinstance(key, Tensor) else key
-        k_int = int(raw_k) if isinstance(raw_k, (int, float)) else 0
+        k_int = (
+            _extract_tensor_scalar_int(key)
+            if isinstance(key, Tensor)
+            else (int(key) if isinstance(key, (int, float)) else 0)
+        )
         return cls(seed=k_int)
 
     def make_seeds(self, count: int = 1) -> Tensor:
@@ -200,7 +420,7 @@ class Generator:
 
     def uniform(
         self,
-        shape: ShapeLike,
+        shape: ShapeLike | Tensor,
         minval: float = 0.0,
         maxval: float = 1.0,
         dtype: DTypeLike = None,
@@ -219,15 +439,21 @@ class Generator:
             Tensor: A tensor of the specified shape filled with uniform values.
         """
         del name
-        return _wrap_tensor(
-            zk_random.uniform(shape, minval, maxval, _zk_dtype(dtype), seed=self._next_seed())
+        step_seed = self._next_seed()
+        return _draw_uniform(
+            shape,
+            minval,
+            maxval,
+            dtype,
+            _to_tensor(self._state_var),
+            step_seed,
         )
 
     stateful_uniform = uniform
 
     def normal(
         self,
-        shape: ShapeLike,
+        shape: ShapeLike | Tensor,
         mean: float = 0.0,
         stddev: float = 1.0,
         dtype: DTypeLike = None,
@@ -246,13 +472,19 @@ class Generator:
             Tensor: A tensor of the specified shape filled with normal values.
         """
         del name
-        return _wrap_tensor(
-            zk_random.normal(shape, mean, stddev, _zk_dtype(dtype), seed=self._next_seed())
+        step_seed = self._next_seed()
+        return _draw_normal(
+            shape,
+            mean,
+            stddev,
+            dtype,
+            _to_tensor(self._state_var),
+            step_seed,
         )
 
     def truncated_normal(
         self,
-        shape: ShapeLike,
+        shape: ShapeLike | Tensor,
         mean: float = 0.0,
         stddev: float = 1.0,
         dtype: DTypeLike = None,
@@ -271,10 +503,13 @@ class Generator:
             Tensor: Sampled truncated normal tensor.
         """
         del name
-        return _wrap_tensor(
-            zk_random.truncated_normal(
-                shape, mean, stddev, _zk_dtype(dtype), seed=self._next_seed()
-            )
+        self._next_seed()
+        return _draw_truncated_normal(
+            shape,
+            mean,
+            stddev,
+            dtype,
+            _to_tensor(self._state_var),
         )
 
     def binomial(
@@ -310,8 +545,8 @@ class Generator:
 
 
 def stateless_uniform(
-    shape: ShapeLike,
-    seed: int | Sequence[int],
+    shape: ShapeLike | Tensor,
+    seed: int | Sequence[int] | Tensor,
     minval: float = 0.0,
     maxval: float = 1.0,
     dtype: DTypeLike = None,
@@ -321,7 +556,7 @@ def stateless_uniform(
 
     Args:
         shape: A 1-D integer Tensor or Python sequence.
-        seed: A shape `[2]` integer sequence or scalar seed.
+        seed: A shape `[2]` integer sequence, `Tensor`, or scalar seed.
         minval: Lower bound on the range of random values to generate.
         maxval: Upper bound on the range of random values to generate.
         dtype: The type of the output.
@@ -331,14 +566,13 @@ def stateless_uniform(
         Tensor: A tensor of the specified shape.
     """
     del name
-    return _wrap_tensor(
-        zk_random.uniform(shape, minval, maxval, _zk_dtype(dtype), seed=_extract_seed(seed))
-    )
+    seed_t, seed_i = _seed_tensor_and_int(seed)
+    return _draw_uniform(shape, minval, maxval, dtype, seed_t, seed_i)
 
 
 def stateless_normal(
-    shape: ShapeLike,
-    seed: int | Sequence[int],
+    shape: ShapeLike | Tensor,
+    seed: int | Sequence[int] | Tensor,
     mean: float = 0.0,
     stddev: float = 1.0,
     dtype: DTypeLike = None,
@@ -348,7 +582,7 @@ def stateless_normal(
 
     Args:
         shape: A 1-D integer Tensor or Python sequence.
-        seed: A shape `[2]` integer sequence or scalar seed.
+        seed: A shape `[2]` integer sequence, `Tensor`, or scalar seed.
         mean: Mean of the normal distribution.
         stddev: Standard deviation of the normal distribution.
         dtype: The type of the output.
@@ -358,14 +592,13 @@ def stateless_normal(
         Tensor: A tensor of the specified shape.
     """
     del name
-    return _wrap_tensor(
-        zk_random.normal(shape, mean, stddev, _zk_dtype(dtype), seed=_extract_seed(seed))
-    )
+    seed_t, seed_i = _seed_tensor_and_int(seed)
+    return _draw_normal(shape, mean, stddev, dtype, seed_t, seed_i)
 
 
 def stateless_truncated_normal(
-    shape: ShapeLike,
-    seed: int | Sequence[int],
+    shape: ShapeLike | Tensor,
+    seed: int | Sequence[int] | Tensor,
     mean: float = 0.0,
     stddev: float = 1.0,
     dtype: DTypeLike = None,
@@ -375,7 +608,7 @@ def stateless_truncated_normal(
 
     Args:
         shape: A 1-D integer Tensor or Python sequence.
-        seed: A shape `[2]` integer sequence or scalar seed.
+        seed: A shape `[2]` integer sequence, `Tensor`, or scalar seed.
         mean: Mean of the truncated normal distribution.
         stddev: Standard deviation before truncation.
         dtype: The type of the output.
@@ -385,9 +618,8 @@ def stateless_truncated_normal(
         Tensor: Sampled truncated normal tensor.
     """
     del name
-    return _wrap_tensor(
-        zk_random.truncated_normal(shape, mean, stddev, _zk_dtype(dtype), seed=_extract_seed(seed))
-    )
+    seed_t, _ = _seed_tensor_and_int(seed)
+    return _draw_truncated_normal(shape, mean, stddev, dtype, seed_t)
 
 
 def _apply_gamma_beta(
@@ -557,7 +789,8 @@ def uniform(
         Tensor: A tensor of the specified shape.
     """
     del name
-    return _wrap_tensor(zk_random.uniform(shape, minval, maxval, _zk_dtype(dtype), seed))
+    seed_t, seed_i = _seed_tensor_and_int(seed)
+    return _draw_uniform(shape, minval, maxval, dtype, seed_t, seed_i)
 
 
 def normal(
@@ -582,7 +815,8 @@ def normal(
         Tensor: A tensor of the specified shape.
     """
     del name
-    return _wrap_tensor(zk_random.normal(shape, mean, stddev, _zk_dtype(dtype), seed))
+    seed_t, seed_i = _seed_tensor_and_int(seed)
+    return _draw_normal(shape, mean, stddev, dtype, seed_t, seed_i)
 
 
 def all_candidate_sampler(
@@ -838,4 +1072,5 @@ def truncated_normal(
         Tensor: Sampled truncated normal tensor.
     """
     del name
-    return _wrap_tensor(zk_random.truncated_normal(shape, mean, stddev, _zk_dtype(dtype), seed))
+    seed_t, _ = _seed_tensor_and_int(seed if seed is not None else (_pyrandom.randrange(1 << 31)))
+    return _draw_truncated_normal(shape, mean, stddev, dtype, seed_t)

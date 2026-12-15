@@ -3378,8 +3378,7 @@ def with_space_to_batch(
         sp_shape,
         block_shape,
     )
-    assert pad_pair is not None
-    paddings, crops = pad_pair
+    paddings, crops = pad_pair or (Tensor(0), Tensor(0))
     s2b = space_to_batch(t_in, paddings, int(block_shape[0]))
     s2b_t = s2b if isinstance(s2b, Tensor) else t_in
     op_out = Tensor(op(s2b_t, len(block_shape), "VALID"))

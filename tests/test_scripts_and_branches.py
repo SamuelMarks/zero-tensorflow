@@ -924,8 +924,8 @@ def test_ci_workflow_configuration() -> None:
     req_runtime = (repo_root / "requirements.txt").read_text(encoding="utf-8")
     req_runtime_lines = [line.strip() for line in req_runtime.splitlines() if line.strip()]
     assert len(req_runtime_lines) == 3
-    assert "ml_switcheroo_ir-0.0.9-py3-none-any.whl" in req_runtime
-    assert "ml_switcheroo_compiler-0.0.4-py3-none-any.whl" in req_runtime
+    assert "ml_switcheroo_ir-0.0.10-py3-none-any.whl" in req_runtime
+    assert "ml_switcheroo_compiler-0.0.5-py3-none-any.whl" in req_runtime
     assert (
         "zero-keras @ "
         "https://github.com/SamuelMarks/zero-keras/releases/download/v3.15.1/"

@@ -6,12 +6,13 @@ import builtins
 import contextlib
 import json
 import logging
+import math
 import os
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import TracebackType
-from typing import TypeAlias
+from typing import TypeAlias, TypeGuard
 
 from zero_tensorflow import debugging as _debugging
 from zero_tensorflow._typing import (
@@ -21,12 +22,23 @@ from zero_tensorflow._typing import (
     TensorOperand,
     WhileBodyProtocol,
     WhileCondProtocol,
+    as_operand,
 )
-from zero_tensorflow.autodiff import GradientTape as _GradientTape
+from zero_tensorflow.autodiff import (
+    GradientTape as _GradientTape,
+)
+from zero_tensorflow.autodiff import (
+    _canonicalize_traced_tf_graph,
+    _normalize_unconnected_gradients,
+    prepare_tf_graph_for_autodiff,
+)
 from zero_tensorflow.core_stubs import is_symbolic_tensor
 from zero_tensorflow.core_tensor import (
+    _GRAPH_INPUT_FEEDS,
+    _VALID_IR_DTYPES,
     Tensor,
     Variable,
+    _TfGraphEvalBackend,
     _to_tensor,
     _wrap,
     _wrap_tensor,
@@ -46,9 +58,24 @@ from zero_tensorflow.spec_types import (
     UnconnectedGradients,
 )
 
+import ml_switcheroo_compiler
 from ml_switcheroo_compiler.core.config import config as _compiler_config
+from ml_switcheroo_compiler.core.tensor import TensorConfig
+from ml_switcheroo_compiler.interpreter.evaluator import evaluate_graph
+from ml_switcheroo_compiler.ir.core import ensure_attrs
+from ml_switcheroo_compiler.tracing import ProxyTensor
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
-from ml_switcheroo_ir import LogicalGraph
+from ml_switcheroo_compiler.transforms.autodiff import grad as _symbolic_grad
+from ml_switcheroo_ir import (
+    DType as _IrDType,
+)
+from ml_switcheroo_ir import (
+    LogicalGraph,
+    LogicalNode,
+)
+from ml_switcheroo_ir import (
+    TensorSpec as _IrTensorSpec,
+)
 from zero_keras import ops as _ops
 from zero_keras import tree as _zk_tree
 from zero_keras.tensors import KerasTensor as _KerasTensor
@@ -127,6 +154,11 @@ def _to_bool(val: Tensor | TensorOperand) -> bool:
         bool: Truth value of `val`.
     """
     if isinstance(val, Tensor):
+        if val._tensor is not None and isinstance(val._tensor.data, ProxyTensor):
+            cur_g = _tracer.active_graph or val._origin_graph
+            feeds = _GRAPH_INPUT_FEEDS.get(id(cur_g), {}) if cur_g is not None else {}
+            if cur_g is None or any(inp not in feeds for inp in cur_g.inputs):
+                return False
         val = val.numpy()
     if isinstance(val, ArrayLikeProtocol):
         val = val.tolist()
@@ -140,6 +172,14 @@ StackedTensorTree: TypeAlias = (
     "| builtins.list[StackedTensorTree] | dict[str, StackedTensorTree]"
 )
 BranchResult: TypeAlias = "Tensor | builtins.tuple[Tensor, ...] | builtins.list[Tensor]"
+WhileCondCallable: TypeAlias = (
+    "WhileCondProtocol | CallableOperandProtocol | Callable[[Tensor], Tensor | bool] "
+    "| Callable[[Tensor, Tensor], Tensor | bool] | Callable[[Tensor, Tensor, Tensor], Tensor | bool]"
+)
+WhileBodyCallable: TypeAlias = (
+    "WhileBodyProtocol | CallableOperandProtocol | Callable[[Tensor], BranchResult] "
+    "| Callable[[Tensor, Tensor], BranchResult] | Callable[[Tensor, Tensor, Tensor], BranchResult]"
+)
 
 
 def _eval_branch(
@@ -268,6 +308,65 @@ def assert_rank(
         _debugging.assert_rank(x, r_int, message=message, name=name)
 
 
+def _select_cond_leaf(
+    pred_ct: ml_switcheroo_compiler.Tensor,
+    t_leaf: Tensor,
+    f_leaf: Tensor,
+) -> Tensor:
+    """Select symbolically between `t_leaf` and `f_leaf` while preserving `t_leaf.dtype`.
+
+    Args:
+        pred_ct: Boolean predicate compiler `Tensor`.
+        t_leaf: True-branch `Tensor`.
+        f_leaf: False-branch `Tensor`.
+
+    Returns:
+        Tensor: Selected `Tensor` with `t_leaf.dtype`.
+    """
+    target_dt = to_dtype(t_leaf.dtype).as_compiler_dtype
+    raw_sel = _ops.cast(
+        _ops.where(pred_ct, _to_tensor(t_leaf), _to_tensor(f_leaf)), target_dt.value
+    )
+    wrapped = _wrap_tensor(raw_sel)
+    if wrapped._tensor is not None and isinstance(wrapped._tensor.data, ProxyTensor):
+        px = wrapped._tensor.data
+        wrapped._tensor = ml_switcheroo_compiler.Tensor(
+            data=ProxyTensor(id=px.id, shape=t_leaf.shape, dtype=target_dt.value),
+            config=TensorConfig(
+                shape=t_leaf.shape,
+                dtype=target_dt,
+                device=_compiler_config.default_device,
+            ),
+        )
+    return wrapped
+
+
+def _combine_cond_branches(
+    pred_ct: ml_switcheroo_compiler.Tensor,
+    t_out: BranchResult,
+    f_out: BranchResult,
+) -> BranchResult:
+    """Select elementwise between `t_out` and `f_out` across `Tensor`, `tuple`, and `list` structures.
+
+    Args:
+        pred_ct: Boolean predicate compiler `Tensor`.
+        t_out: Traced `true_fn` branch result.
+        f_out: Traced `false_fn` branch result.
+
+    Returns:
+        BranchResult: Selected symbolic `Tensor`, `tuple`, or `list` preserving both branches.
+    """
+    if isinstance(t_out, builtins.tuple) and isinstance(f_out, builtins.tuple):
+        return builtins.tuple(
+            _select_cond_leaf(pred_ct, ti, fi) for ti, fi in zip(t_out, f_out, strict=False)
+        )
+    if isinstance(t_out, builtins.list) and isinstance(f_out, builtins.list):
+        return [_select_cond_leaf(pred_ct, ti, fi) for ti, fi in zip(t_out, f_out, strict=False)]
+    t_single = t_out if isinstance(t_out, Tensor) else _wrap_tensor(t_out)
+    f_single = f_out if isinstance(f_out, Tensor) else _wrap_tensor(f_out)
+    return _select_cond_leaf(pred_ct, t_single, f_single)
+
+
 def cond(
     pred: Tensor | TensorOperand = None,
     true_fn: Callable[[], Tensor | Sequence[Tensor | TensorOperand] | TensorOperand]
@@ -295,19 +394,10 @@ def cond(
     if pred is None:
         return None
     if _tracer.is_tracing and _tracer.active_graph is not None:
-        parent_graph = _tracer.active_graph
-        true_graph = LogicalGraph(name="cond_true")
-        _tracer.active_graph = true_graph
+        pred_ct = _to_tensor(pred, dtype=DType.Bool)
         t_out = _eval_branch(true_fn)
-        false_graph = LogicalGraph(name="cond_false")
-        _tracer.active_graph = false_graph
         f_out = _eval_branch(false_fn)
-        _tracer.active_graph = parent_graph
-        parent_graph.nodes.update(true_graph.nodes)
-        parent_graph.nodes.update(false_graph.nodes)
-        if isinstance(t_out, Tensor) and isinstance(f_out, Tensor):
-            return _wrap_tensor(_ops.where(_to_tensor(pred), _to_tensor(t_out), _to_tensor(f_out)))
-        return t_out
+        return _combine_cond_branches(pred_ct, t_out, f_out)
     return _eval_branch(true_fn) if _to_bool(pred) else _eval_branch(false_fn)
 
 
@@ -461,9 +551,288 @@ def _check_shape_invariants(
         raise ValueError("Loop variable shape is not compatible with shape_invariant.")
 
 
+def _bind_external_subgraph_inputs(
+    sub_graph: LogicalGraph,
+    parent_graph: LogicalGraph,
+) -> list[str]:
+    """Register any outer `parent_graph` node/input references in `sub_graph.inputs` for verification.
+
+    Args:
+        sub_graph: Inner `cond` or `body` `LogicalGraph`.
+        parent_graph: Enclosing `LogicalGraph`.
+
+    Returns:
+        list[str]: Outer `parent_graph.nodes` IDs captured by `sub_graph`.
+    """
+    captured_nodes: list[str] = []
+    known = set(sub_graph.nodes.keys()) | set(sub_graph.inputs)
+    for node in sub_graph.nodes.values():
+        for inp_id in node.inputs:
+            if inp_id and inp_id not in known:
+                known.add(inp_id)
+                sub_graph.inputs.append(inp_id)
+                if inp_id in parent_graph.input_specs:
+                    sub_graph.input_specs[inp_id] = parent_graph.input_specs[inp_id]
+                else:
+                    captured_nodes.append(inp_id)
+                    p_meta = (
+                        parent_graph.nodes[inp_id].shape_metadata
+                        if inp_id in parent_graph.nodes
+                        else ()
+                    )
+                    p_shape = builtins.tuple(
+                        int(d) if isinstance(d, int) else 1 for d in (p_meta or ())
+                    )
+                    sub_graph.input_specs[inp_id] = _IrTensorSpec(
+                        shape=p_shape, dtype=_IrDType("float32")
+                    )
+    return captured_nodes
+
+
+def _ensure_subgraph_output_node(
+    val: Tensor | TensorOperand,
+    sub_graph: LogicalGraph,
+    tag: str,
+) -> str:
+    """Resolve `val` to a `LogicalNode` ID inside `sub_graph.nodes`, inserting `Identity` if needed.
+
+    Args:
+        val: Traced tensor or operand produced inside `sub_graph`.
+        sub_graph: Active `cond` or `body` `LogicalGraph`.
+        tag: Prefix for generated `Identity` node IDs.
+
+    Returns:
+        str: Node ID guaranteed to exist in `sub_graph.nodes`.
+    """
+    tf_val = _wrap_tensor(val)
+    ct = _to_tensor(tf_val)
+    nid = str(ct.data.id) if isinstance(ct.data, ProxyTensor) else ""
+    if nid not in sub_graph.nodes:
+        id_nid = f"{tag}_out_{uuid.uuid4().hex[:6]}"
+        sub_graph.nodes[id_nid] = LogicalNode(
+            id=id_nid,
+            op_type="Identity",
+            domain="ai.onnx",
+            inputs=[nid] if nid else [],
+            outputs=[id_nid],
+            shape_metadata=tf_val.shape,
+        )
+        return id_nid
+    return nid
+
+
+def _pack_loop_tensors_1d(tensors: Sequence[Tensor]) -> Tensor:
+    """Pack a sequence of `Tensor`s into a single 1-D `float32` carry vector via grounded ONNX ops.
+
+    Args:
+        tensors: Non-empty sequence of `Tensor` loop variables.
+
+    Returns:
+        Tensor: 1-D `float32` concatenated carry `Tensor`.
+    """
+    parts: list[ml_switcheroo_compiler.Tensor] = []
+    for t_item in tensors:
+        numel = max(1, math.prod(t_item.shape))
+        casted = _ops.cast(_to_tensor(t_item), "float32")
+        parts.append(_to_tensor(_ops.reshape(casted, (numel,))))
+    return _wrap_tensor(_ops.concatenate(parts, axis=0))
+
+
+def _unpack_loop_tensors_1d(
+    packed: Tensor,
+    specs: Sequence[builtins.tuple[builtins.tuple[int, ...], DType]],
+) -> list[Tensor]:
+    """Unpack a 1-D `float32` carry vector back into per-variable `Tensor` shapes and dtypes.
+
+    Args:
+        packed: 1-D `float32` carry `Tensor`.
+        specs: Sequence of `(shape, dtype)` descriptors for each loop variable.
+
+    Returns:
+        list[Tensor]: Unpacked `Tensor` loop variables.
+    """
+    out: list[Tensor] = []
+    offset = 0
+    for shape_k, dt_k in specs:
+        numel = max(1, math.prod(shape_k))
+        sliced = packed[offset : offset + numel]
+        offset += numel
+        reshaped = _ops.reshape(_to_tensor(sliced), shape_k)
+        restored = _ops.cast(reshaped, dt_k.value) if dt_k != DType.Float32 else reshaped
+        out.append(_wrap_tensor(restored))
+    return out
+
+
+def _make_subgraph_carry_seed(
+    sub_graph: LogicalGraph,
+    shape: builtins.tuple[int, ...],
+    dt_obj: DType,
+    prefix: str,
+) -> Tensor:
+    """Initialize `sub_graph` with its carry input and leading `Identity` node for `evaluate_graph`.
+
+    Args:
+        sub_graph: Fresh `cond` or `body` `LogicalGraph`.
+        shape: Carry tensor shape.
+        dt_obj: Carry tensor `DType`.
+        prefix: Name prefix (`'cond'` or `'body'`).
+
+    Returns:
+        Tensor: Symbolic `ProxyTensor`-backed carry `Tensor` rooted at `sub_graph`'s first node.
+    """
+    in_id = f"{prefix}_carry_in_{uuid.uuid4().hex[:6]}"
+    id_nid = f"0000_{prefix}_carry_id_{uuid.uuid4().hex[:6]}"
+    ir_dt = _IrDType(dt_obj.value) if dt_obj.value in _VALID_IR_DTYPES else _IrDType("float32")
+    sub_graph.inputs.append(in_id)
+    sub_graph.input_specs[in_id] = _IrTensorSpec(shape=shape, dtype=ir_dt)
+    sub_graph.nodes[id_nid] = LogicalNode(
+        id=id_nid,
+        op_type="Identity",
+        domain="ai.onnx",
+        inputs=[in_id],
+        outputs=[id_nid],
+        shape_metadata=shape,
+    )
+    msc_dt = dt_obj.as_compiler_dtype
+    sym_ct = ml_switcheroo_compiler.Tensor(
+        data=ProxyTensor(id=id_nid, shape=shape, dtype=msc_dt.value),
+        config=TensorConfig(shape=shape, dtype=msc_dt, device=_compiler_config.default_device),
+    )
+    sym_tf = _wrap_tensor(sym_ct)
+    sym_tf._traced_node_ids[id(sub_graph)] = id_nid
+    return sym_tf
+
+
+def _trace_while_loop_aot(
+    cond_fn: WhileCondProtocol,
+    body_fn: WhileBodyProtocol,
+    loop_vars: Sequence[Tensor | TensorOperand] | Tensor | TensorOperand,
+    parent_graph: LogicalGraph,
+) -> BranchResult:
+    """Trace `cond_fn` and `body_fn` into ONNX `Loop` subgraphs inside `parent_graph`.
+
+    Args:
+        cond_fn: Loop continuation predicate callable.
+        body_fn: Loop step body callable.
+        loop_vars: Initial loop variable (`Tensor`, `tuple`, or `list`).
+        parent_graph: Active outer `LogicalGraph`.
+
+    Returns:
+        BranchResult: Symbolic `Loop` output `Tensor`, `tuple`, or `list`.
+    """
+    is_seq = isinstance(loop_vars, (builtins.tuple, builtins.list))
+    is_tuple = isinstance(loop_vars, builtins.tuple)
+    init_list: list[Tensor] = (
+        [_wrap_tensor(v) for v in loop_vars]
+        if isinstance(loop_vars, (builtins.tuple, builtins.list))
+        else [_wrap_tensor(loop_vars)]
+    )
+    multi = len(init_list) > 1
+    specs = [(t.shape, to_dtype(t.dtype)) for t in init_list]
+
+    init_carry = _pack_loop_tensors_1d(init_list) if multi else init_list[0]
+    init_ct = _to_tensor(init_carry)
+    init_nid = str(init_ct.data.id) if isinstance(init_ct.data, ProxyTensor) else ""
+    carry_shape = init_carry.shape
+    carry_dt = to_dtype(init_carry.dtype)
+
+    saved_cache = dict(_tracer.constant_cache)
+    cond_graph = LogicalGraph(name="while_cond")
+    cond_seed = _make_subgraph_carry_seed(cond_graph, carry_shape, carry_dt, "cond")
+    cond_seed_nid = next(iter(cond_graph.nodes.keys()))
+    _tracer.active_graph = cond_graph
+    _tracer.constant_cache = {}
+    try:
+        cond_args = _unpack_loop_tensors_1d(cond_seed, specs) if multi else [cond_seed]
+        pre_cond_nids = set(cond_graph.nodes.keys())
+        raw_c = cond_fn(*cond_args) if is_seq else cond_fn(cond_args[0])
+        new_cond_nids = [k for k in cond_graph.nodes if k not in pre_cond_nids]
+        if isinstance(raw_c, builtins.bool) and new_cond_nids:
+            cond_out_nid = new_cond_nids[-1]
+        else:
+            cond_out_nid = _ensure_subgraph_output_node(raw_c, cond_graph, "cond")
+        cond_graph.outputs = (
+            [cond_out_nid, cond_seed_nid] if cond_out_nid != cond_seed_nid else [cond_out_nid]
+        )
+    finally:
+        _tracer.active_graph = parent_graph
+        _tracer.constant_cache = dict(saved_cache)
+    _canonicalize_traced_tf_graph(cond_graph)
+    ext_cond = _bind_external_subgraph_inputs(cond_graph, parent_graph)
+
+    body_graph = LogicalGraph(name="while_body")
+    body_seed = _make_subgraph_carry_seed(body_graph, carry_shape, carry_dt, "body")
+    body_seed_nid = next(iter(body_graph.nodes.keys()))
+    _tracer.active_graph = body_graph
+    _tracer.constant_cache = {}
+    try:
+        body_args = _unpack_loop_tensors_1d(body_seed, specs) if multi else [body_seed]
+        raw_b = body_fn(*body_args) if is_seq else body_fn(body_args[0])
+        if multi:
+            b_items = (
+                [_wrap_tensor(x) for x in raw_b]
+                if isinstance(raw_b, (builtins.tuple, builtins.list))
+                else [_wrap_tensor(raw_b)]
+            )
+            body_packed: Tensor | TensorOperand = _pack_loop_tensors_1d(b_items)
+        else:
+            body_packed = (
+                raw_b[0]
+                if isinstance(raw_b, (builtins.tuple, builtins.list)) and len(raw_b) > 0
+                else raw_b
+            )
+        body_out_nid = _ensure_subgraph_output_node(body_packed, body_graph, "body")
+        body_graph.outputs = (
+            [body_out_nid, body_seed_nid] if body_out_nid != body_seed_nid else [body_out_nid]
+        )
+    finally:
+        _tracer.active_graph = parent_graph
+        _tracer.constant_cache = saved_cache
+    _canonicalize_traced_tf_graph(body_graph)
+    ext_body = _bind_external_subgraph_inputs(body_graph, parent_graph)
+
+    loop_inputs: list[str] = [init_nid]
+    for ext_nid in [*ext_cond, *ext_body]:
+        if ext_nid not in loop_inputs:
+            loop_inputs.append(ext_nid)
+
+    loop_id = f"while_loop_{uuid.uuid4().hex[:8]}"
+    sub_map = {"cond": cond_graph, "body": body_graph}
+    _tracer.add_node(
+        LogicalNode(
+            id=loop_id,
+            op_type="Loop",
+            domain="ai.onnx",
+            inputs=loop_inputs,
+            outputs=[loop_id],
+            attributes=ensure_attrs({"body": body_graph, "cond": cond_graph}),
+            subgraphs=sub_map,
+            shape_metadata=carry_shape,
+        )
+    )
+    msc_carry_dt = carry_dt.as_compiler_dtype
+    loop_out_tf = _wrap_tensor(
+        ml_switcheroo_compiler.Tensor(
+            data=ProxyTensor(id=loop_id, shape=carry_shape, dtype=msc_carry_dt.value),
+            config=TensorConfig(
+                shape=carry_shape,
+                dtype=msc_carry_dt,
+                device=_compiler_config.default_device,
+            ),
+        )
+    )
+    loop_out_tf._traced_node_ids[id(parent_graph)] = loop_id
+    if multi:
+        unpacked_out = _unpack_loop_tensors_1d(loop_out_tf, specs)
+        return builtins.tuple(unpacked_out) if is_tuple else unpacked_out
+    if is_seq:
+        return (loop_out_tf,) if is_tuple else [loop_out_tf]
+    return loop_out_tf
+
+
 def while_loop(
-    cond: WhileCondProtocol | CallableOperandProtocol | TensorOperand = None,
-    body: WhileBodyProtocol | CallableOperandProtocol | TensorOperand = None,
+    cond: WhileCondCallable | TensorOperand = None,
+    body: WhileBodyCallable | TensorOperand = None,
     loop_vars: Sequence[Tensor | TensorOperand] | Tensor | TensorOperand = None,
     shape_invariants: TensorOperand = None,
     parallel_iterations: int = 10,
@@ -498,10 +867,7 @@ def while_loop(
 
     _check_shape_invariants(loop_vars, shape_invariants)
     if _tracer.is_tracing and _tracer.active_graph is not None:
-        step_state = (
-            body(*loop_vars) if isinstance(loop_vars, (builtins.tuple, list)) else body(loop_vars)
-        )
-        return _wrap(step_state)
+        return _trace_while_loop_aot(cond, body, loop_vars, _tracer.active_graph)
 
     state: Sequence[Tensor | TensorOperand] | Tensor | TensorOperand = loop_vars
     max_steps = maximum_iterations if isinstance(maximum_iterations, int) else 10000
@@ -528,8 +894,8 @@ def _unpack_elems(elems: Tensor | Sequence[TensorOperand] | TensorOperand) -> li
     if isinstance(elems, Sequence) and not isinstance(elems, (str, bytes)):
         return [_wrap_tensor(item) for item in elems]
     unstacked = _ops.unstack(_to_tensor(elems), axis=0)
-    assert isinstance(unstacked, Sequence)
-    return [_wrap_tensor(s) for s in unstacked]
+    seq = unstacked if isinstance(unstacked, Sequence) else [unstacked]
+    return [_wrap_tensor(s) for s in seq]
 
 
 def scan(
@@ -712,7 +1078,7 @@ def map_fn(
             Stacked mapped result, or `None` if `elems is None`.
     """
     del dtype, parallel_iterations, back_prop, swap_memory, infer_shape, name, fn_output_signature
-    if not callable(fn) or elems is None:
+    if not isinstance(fn, CallableOperandProtocol) or elems is None:
         return None
     if isinstance(elems, Mapping):
         unpacked_map = {k: _unpack_elems(v) for k, v in elems.items()}
@@ -728,7 +1094,6 @@ def map_fn(
         slices_list = list(_unpack_elems(elems))
     if not slices_list:
         return Tensor([])
-    assert isinstance(fn, CallableOperandProtocol)
     mapped_raw = [fn(s) for s in slices_list]
     return _stack_nested_outputs(mapped_raw)
 
@@ -924,6 +1289,33 @@ def recompute_grad(
     return f if isinstance(f, CallableOperandProtocol) else None
 
 
+def _resolve_or_bind_grad_id(tensor: Tensor, graph: LogicalGraph) -> str:
+    """Resolve `tensor`'s node/input ID in `graph`, binding it via `_to_tensor` if absent.
+
+    Args:
+        tensor: Target `Tensor` or `Variable`.
+        graph: Target `LogicalGraph`.
+
+    Returns:
+        str: Node or input identifier inside `graph`.
+    """
+    gid = id(graph)
+    existing = tensor._traced_node_ids.get(gid)
+    if existing is not None and (existing in graph.nodes or existing in graph.inputs):
+        return existing
+    if (
+        tensor._tensor is not None
+        and isinstance(tensor._tensor.data, ProxyTensor)
+        and (
+            str(tensor._tensor.data.id) in graph.nodes
+            or str(tensor._tensor.data.id) in graph.inputs
+        )
+    ):
+        return str(tensor._tensor.data.id)
+    ct = _to_tensor(tensor)
+    return str(ct.data.id) if isinstance(ct.data, ProxyTensor) else ""
+
+
 def gradients(
     ys: Tensor | Sequence[Tensor] | TensorOperand = None,
     xs: Tensor | Sequence[Tensor] | TensorOperand = None,
@@ -934,7 +1326,7 @@ def gradients(
     stop_gradients: Sequence[Tensor] | None = None,
     unconnected_gradients: UnconnectedGradients | str = UnconnectedGradients.NONE,
 ) -> list[Tensor | None] | None:
-    """Construct symbolic derivatives of sum of `ys` w.r.t. `x` in `xs`.
+    """Construct symbolic derivatives of sum of `ys` w.r.t. `x` in `xs` via `ml_switcheroo_compiler.grad`.
 
     Args:
         ys: A `Tensor` or list of `Tensor`s to be differentiated.
@@ -949,11 +1341,134 @@ def gradients(
     Returns:
         list[Tensor | None] | None: List of gradient tensors for each `x` in `xs`, or `None`.
     """
-    del grad_ys, name, gate_gradients, aggregation_method, stop_gradients, unconnected_gradients
+    del name, gate_gradients, aggregation_method
     if ys is None or xs is None:
         return None
-    xs_list = list(xs) if isinstance(xs, Sequence) and not isinstance(xs, (str, bytes)) else [xs]
-    return [_wrap_tensor(_ops.ones_like(_to_tensor(x))) for x in xs_list]
+
+    mode = _normalize_unconnected_gradients(unconnected_gradients)
+    ys_raw = list(ys) if isinstance(ys, Sequence) and not isinstance(ys, (str, bytes)) else [ys]
+    xs_raw = list(xs) if isinstance(xs, Sequence) and not isinstance(xs, (str, bytes)) else [xs]
+    ys_list: list[Tensor] = [y if isinstance(y, Tensor) else _wrap_tensor(y) for y in ys_raw]
+    xs_list: list[Tensor] = [x if isinstance(x, Tensor) else _wrap_tensor(x) for x in xs_raw]
+    gys_raw: list[Tensor | TensorOperand] = (
+        list(grad_ys)
+        if isinstance(grad_ys, Sequence) and not isinstance(grad_ys, (str, bytes))
+        else ([grad_ys] * len(ys_list) if grad_ys is not None else [None] * len(ys_list))
+    )
+
+    was_tracing = bool(_tracer.is_tracing and _tracer.active_graph is not None)
+    prev_graph: LogicalGraph | None = _tracer.active_graph
+    prev_tr = _tracer.is_tracing
+    if was_tracing and _tracer.active_graph is not None:
+        graph = _tracer.active_graph
+    else:
+        graph = LogicalGraph(name="eager_gradients")
+        _tracer.active_graph = graph
+        _tracer.is_tracing = True
+
+    try:
+        wrt_ids: list[str] = []
+        for idx, x_obj in enumerate(xs_list):
+            if not was_tracing:
+                in_id = f"eager_wrt_{idx}_{uuid.uuid4().hex[:6]}"
+                dt_str = to_dtype(x_obj.dtype).value
+                ir_dt = _IrDType(dt_str) if dt_str in _VALID_IR_DTYPES else _IrDType("float32")
+                graph.inputs.append(in_id)
+                graph.input_specs[in_id] = _IrTensorSpec(shape=x_obj.shape, dtype=ir_dt)
+                _GRAPH_INPUT_FEEDS.setdefault(id(graph), {})[in_id] = _to_tensor(x_obj).data
+                x_obj._traced_node_ids[id(graph)] = in_id
+                wrt_ids.append(in_id)
+            else:
+                wrt_ids.append(_resolve_or_bind_grad_id(x_obj, graph))
+
+        saved_stop_ops: list[builtins.tuple[LogicalNode, str]] = []
+        if stop_gradients:
+            for sg_t in stop_gradients:
+                sg_id = _resolve_or_bind_grad_id(sg_t, graph)
+                if sg_id in graph.nodes:
+                    sg_node = graph.nodes[sg_id]
+                    saved_stop_ops.append((sg_node, sg_node.op_type))
+                    sg_node.op_type = "StopGradient"
+
+        accum: list[Tensor | None] = [None] * len(xs_list)
+        try:
+            for y_idx, y_obj in enumerate(ys_list):
+                y_id = _resolve_or_bind_grad_id(y_obj, graph)
+                if y_id not in graph.nodes:
+                    alias_id = f"grad_y_id_{y_idx}_{uuid.uuid4().hex[:6]}"
+                    graph.nodes[alias_id] = LogicalNode(
+                        id=alias_id,
+                        op_type="Identity",
+                        domain="ai.onnx",
+                        inputs=[y_id] if y_id else [],
+                        outputs=[alias_id],
+                        shape_metadata=y_obj.shape,
+                    )
+                    y_id = alias_id
+
+                cot_map: dict[str, str] | None = None
+                gy_item = gys_raw[y_idx] if y_idx < len(gys_raw) else None
+                if gy_item is not None:
+                    gy_t = gy_item if isinstance(gy_item, Tensor) else _wrap_tensor(gy_item)
+                    gy_id = _resolve_or_bind_grad_id(gy_t, graph)
+                    cot_map = {y_id: gy_id}
+
+                ad_graph = prepare_tf_graph_for_autodiff(graph)
+                grad_graph = _symbolic_grad(ad_graph, wrt_ids, y_id, cotangent_id=cot_map)
+                if was_tracing:
+                    graph.nodes.update(grad_graph.nodes)
+                    for x_i, (x_obj, g_nid) in enumerate(
+                        zip(xs_list, grad_graph.outputs, strict=False)
+                    ):
+                        if g_nid.startswith("grad_zero"):
+                            continue
+                        dt_comp = to_dtype(x_obj.dtype).as_compiler_dtype
+                        sym_g = _wrap_tensor(
+                            ml_switcheroo_compiler.Tensor(
+                                data=ProxyTensor(id=g_nid, shape=x_obj.shape, dtype=dt_comp.value),
+                                config=TensorConfig(
+                                    shape=x_obj.shape,
+                                    dtype=dt_comp,
+                                    device=_compiler_config.default_device,
+                                ),
+                            )
+                        )
+                        sym_g._traced_node_ids[id(graph)] = g_nid
+                        prev_acc = accum[x_i]
+                        accum[x_i] = sym_g if prev_acc is None else (prev_acc + sym_g)
+                else:
+                    feeds = dict(_GRAPH_INPUT_FEEDS.get(id(graph), {}))
+                    _tracer.is_tracing = False
+                    try:
+                        evaluated = evaluate_graph(grad_graph, feeds, backend=_TfGraphEvalBackend)
+                        for x_i, (x_obj, g_nid) in enumerate(
+                            zip(xs_list, grad_graph.outputs, strict=False)
+                        ):
+                            if g_nid.startswith("grad_zero"):
+                                continue
+                            g_mat = _wrap_tensor(
+                                _to_tensor(as_operand(evaluated.get(g_nid, 0.0)), dtype=x_obj.dtype)
+                            )
+                            prev_acc = accum[x_i]
+                            accum[x_i] = g_mat if prev_acc is None else (prev_acc + g_mat)
+                    finally:
+                        _tracer.is_tracing = True
+        finally:
+            for node_obj, orig_op in saved_stop_ops:
+                node_obj.op_type = orig_op
+    finally:
+        _tracer.active_graph = prev_graph
+        _tracer.is_tracing = prev_tr
+        if not was_tracing:
+            _GRAPH_INPUT_FEEDS.pop(id(graph), None)
+            for x_obj in xs_list:
+                x_obj._traced_node_ids.pop(id(graph), None)
+
+    if mode == "zero":
+        for idx, (cur_g, x_obj) in enumerate(zip(accum, xs_list, strict=False)):
+            if cur_g is None:
+                accum[idx] = _wrap_tensor(_ops.zeros_like(_to_tensor(x_obj)))
+    return accum
 
 
 def _null_grad(*args: TensorOperand, **kwargs: TensorOperand) -> None:
@@ -3188,7 +3703,9 @@ class mlir:
             return f'module attributes {{tf.pipeline = "{pass_pipeline}"}} {{}}'
 
 
-def _is_composite_tensor(val: TensorOperand) -> bool:
+def _is_composite_tensor(
+    val: TensorOperand,
+) -> TypeGuard[SparseTensor | RaggedTensor | IndexedSlices]:
     """Return `True` if `val` is a `SparseTensor`, `RaggedTensor`, or `IndexedSlices`.
 
     Args:
@@ -3200,7 +3717,9 @@ def _is_composite_tensor(val: TensorOperand) -> bool:
     return isinstance(val, (SparseTensor, RaggedTensor, IndexedSlices))
 
 
-def _composite_components(val: TensorOperand) -> list[TensorOperand]:
+def _composite_components(
+    val: SparseTensor | RaggedTensor | IndexedSlices,
+) -> list[TensorOperand]:
     """Extract the component tensors of a composite tensor (`SparseTensor`, `RaggedTensor`, `IndexedSlices`).
 
     Args:
@@ -3213,7 +3732,6 @@ def _composite_components(val: TensorOperand) -> list[TensorOperand]:
         return [val.indices, val.values, Tensor(val.dense_shape, dtype=DType.Int64)]
     if isinstance(val, RaggedTensor):
         return [Tensor(val.flat_values), Tensor(val.row_splits, dtype=DType.Int64)]
-    assert isinstance(val, IndexedSlices)
     comps: list[TensorOperand] = [val.values, val.indices]
     if val.dense_shape is not None:
         comps.append(val.dense_shape)
@@ -3737,10 +4255,9 @@ class _XlaExperimentalNamespace:
         Returns:
             list[Tensor]: Compiled output tensor list.
         """
-        if not callable(computation):
+        if not isinstance(computation, CallableOperandProtocol):
             return []
         in_args = list(inputs) if inputs is not None else []
-        assert isinstance(computation, CallableOperandProtocol)
         res = computation(*in_args)
         if isinstance(res, (list, builtins.tuple)):
             return [_wrap_tensor(r) for r in res]

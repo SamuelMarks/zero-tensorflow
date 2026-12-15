@@ -7,7 +7,7 @@ import enum
 import inspect
 import textwrap
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Generic, ParamSpec, TypeVar, overload
+from typing import Generic, ParamSpec, TypeVar, overload
 
 from zero_tensorflow._typing import TensorOperand
 
@@ -161,31 +161,29 @@ class experimental:
 
     Feature = _FeatureEnum
 
-    if TYPE_CHECKING:
+    @overload
+    @staticmethod
+    def do_not_convert(func: F) -> F:
+        """Overload for direct function decoration.
 
-        @overload
-        @staticmethod
-        def do_not_convert(func: F) -> F:
-            """Overload for direct function decoration.
+        Args:
+            func: Target function excluded from AutoGraph conversion.
 
-            Args:
-                func: Target function excluded from AutoGraph conversion.
+        Returns:
+            F: Unmodified target function marked as non-converted.
+        """
 
-            Returns:
-                F: Unmodified target function marked as non-converted.
-            """
+    @overload
+    @staticmethod
+    def do_not_convert(func: None = None) -> Callable[[F], F]:
+        """Overload for factory decoration.
 
-        @overload
-        @staticmethod
-        def do_not_convert(func: None = None) -> Callable[[F], F]:
-            """Overload for factory decoration.
+        Args:
+            func: `None` when used as `@do_not_convert()` factory.
 
-            Args:
-                func: `None` when used as `@do_not_convert()` factory.
-
-            Returns:
-                Callable[[F], F]: Decorator marking a target function as excluded from conversion.
-            """
+        Returns:
+            Callable[[F], F]: Decorator marking a target function as excluded from conversion.
+        """
 
     @staticmethod
     def do_not_convert(

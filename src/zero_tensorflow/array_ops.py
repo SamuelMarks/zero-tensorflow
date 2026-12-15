@@ -48,6 +48,14 @@ import ml_switcheroo_compiler.core as msc_core
 import ml_switcheroo_compiler.ops as _ops
 from ml_switcheroo_compiler.core.config import config as _compiler_config
 from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import TensorConfig
+from ml_switcheroo_compiler.ops.configs import ConvConfig
+from ml_switcheroo_compiler.ops.dispatcher import dispatch_op
+from ml_switcheroo_compiler.ops.linalg.conv import (
+    conv_general_dilated as _msc_conv_general_dilated,
+)
+from ml_switcheroo_compiler.ops.nn.activations import one_hot as _msc_one_hot
+from ml_switcheroo_compiler.tracing import ProxyTensor
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from zero_keras import initializers as _k_initializers
 from zero_keras import ops as _k_ops
@@ -935,6 +943,74 @@ def random_uniform_initializer(
     return _k_initializers.RandomUniform(minval=float(minval), maxval=float(maxval), seed=seed)
 
 
+def _normalize_conv_spatial_param(
+    raw: int | Sequence[int] | str | None,
+    spatial_rank: int,
+    lhs_rank: int,
+    channels_first: builtins.bool,
+) -> builtins.tuple[int, ...]:
+    """Normalize a convolution stride or dilation specification to `spatial_rank` integers.
+
+    Args:
+        raw: Scalar integer, sequence of integers, `'[]'` sentinel, or `None`.
+        spatial_rank: Number of spatial dimensions (`lhs_rank - 2`).
+        lhs_rank: Rank of the activation tensor (`spatial_rank + 2`).
+        channels_first: Whether channel axis precedes spatial axes (`NC...`).
+
+    Returns:
+        tuple[int, ...]: Tuple of `spatial_rank` positive integers.
+    """
+    if isinstance(raw, int) and not isinstance(raw, builtins.bool):
+        return (int(raw),) * spatial_rank
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and len(raw) > 0:
+        ints = [int(v) for v in raw]
+        if len(ints) == lhs_rank:
+            return builtins.tuple(ints[2:] if channels_first else ints[1:-1])
+        if len(ints) == 1:
+            return (ints[0],) * spatial_rank
+        return builtins.tuple(ints[:spatial_rank]) + (1,) * builtins.max(
+            0, spatial_rank - len(ints)
+        )
+    return (1,) * spatial_rank
+
+
+def _normalize_conv_padding(
+    padding: str | None,
+    explicit_paddings: Sequence[int] | str,
+    spatial_rank: int,
+    lhs_rank: int,
+    channels_first: builtins.bool,
+) -> str | builtins.tuple[builtins.tuple[int, int], ...]:
+    """Normalize `padding` and `explicit_paddings` for `ConvGeneralDilated`.
+
+    Args:
+        padding: `'VALID'`, `'SAME'`, or `'EXPLICIT'`.
+        explicit_paddings: Flat integer sequence `[pad_before, pad_after, ...]` or `'[]'`.
+        spatial_rank: Number of spatial dimensions.
+        lhs_rank: Rank of the input activation tensor.
+        channels_first: Whether channel axis precedes spatial axes.
+
+    Returns:
+        str | tuple[tuple[int, int], ...]: `'VALID'`, `'SAME'`, or per-spatial-axis `(before, after)` pairs.
+    """
+    pad_upper = str(padding or "VALID").upper()
+    if (
+        pad_upper == "EXPLICIT"
+        and not isinstance(explicit_paddings, str)
+        and len(explicit_paddings) >= 2 * spatial_rank
+    ):
+        ep_ints = [int(v) for v in explicit_paddings]
+        sp_ep = (
+            (ep_ints[4:] if channels_first else ep_ints[2:-2])
+            if len(ep_ints) == 2 * lhs_rank
+            else ep_ints[: 2 * spatial_rank]
+        )
+        return builtins.tuple(
+            (sp_ep[2 * i], sp_ep[2 * i + 1]) for i in builtins.range(spatial_rank)
+        )
+    return "SAME" if pad_upper == "SAME" else "VALID"
+
+
 def conv(
     input: Tensor | TensorOperand = None,
     filter: Tensor | TensorOperand = None,
@@ -948,39 +1024,75 @@ def conv(
     name: str | None = None,
     *args: Tensor | TensorOperand,
     **kwargs: Tensor | TensorOperand,
-) -> Tensor | builtins.tuple[Tensor, ...] | builtins.list[Tensor]:
+) -> Tensor:
     """Compute N-D convolution of `input` and `filter`.
 
     Args:
         input: Input activation tensor.
         filter: Convolution kernel tensor.
         strides: Stride specification.
-        padding: Padding mode (`'VALID'` or `'SAME'`).
+        padding: Padding mode (`'VALID'`, `'SAME'`, or `'EXPLICIT'`).
         explicit_paddings: Explicit padding amounts when `padding == 'EXPLICIT'`.
-        data_format: Data format (`'CHANNELS_LAST'` or `'CHANNELS_FIRST'`).
+        data_format: Data format (`'CHANNELS_LAST'`, `'CHANNELS_FIRST'`, `'NHWC'`, `'NCHW'`, etc.).
         dilations: Dilation factor per spatial dimension.
-        batch_dims: Number of batch dimensions.
+        batch_dims: Number of leading batch dimensions.
         groups: Number of channel groups.
         name: Optional operation name.
         *args: Additional positional operation arguments.
         **kwargs: Additional keyword operation arguments.
 
     Returns:
-        Tensor | tuple[Tensor, ...] | list[Tensor]: Convolved `Tensor`.
+        Tensor: Convolved `Tensor`.
     """
-    del (
-        strides,
+    del name, kwargs
+    pos = [x for x in (input, filter, *args) if x is not None]
+    if len(pos) < 2:
+        return _wrap_tensor(_ops.zeros(()))
+
+    lhs = _to_tensor(pos[0])
+    rhs = _to_tensor(pos[1])
+    b_dims = builtins.max(1, int(batch_dims))
+    orig_lhs_shape = _int_shape(lhs)
+    batch_prefix: builtins.tuple[int, ...] = ()
+    if b_dims > 1 and len(orig_lhs_shape) >= b_dims + 2:
+        batch_prefix = orig_lhs_shape[:b_dims]
+        flat_b = int(math.prod(batch_prefix))
+        lhs = _to_tensor(_k_ops.reshape(lhs, (flat_b, *orig_lhs_shape[b_dims:])))
+
+    lhs_rank = len(lhs.shape)
+    rhs_rank = len(rhs.shape)
+    if lhs_rank < 3 or rhs_rank < 3:
+        return _wrap_tensor(_k_ops.matmul(lhs, rhs))
+
+    spatial_rank = lhs_rank - 2
+    df_upper = str(data_format or "CHANNELS_LAST").upper()
+    channels_first = df_upper in ("CHANNELS_FIRST", "NCW", "NCHW", "NCDHW")
+    lhs_spec = (
+        (0, 1, *builtins.range(2, lhs_rank))
+        if channels_first
+        else (0, lhs_rank - 1, *builtins.range(1, lhs_rank - 1))
+    )
+    rhs_spec = (rhs_rank - 1, rhs_rank - 2, *builtins.range(0, rhs_rank - 2))
+    win_strides = _normalize_conv_spatial_param(strides, spatial_rank, lhs_rank, channels_first)
+    rhs_dil = _normalize_conv_spatial_param(dilations, spatial_rank, lhs_rank, channels_first)
+    pad_spec = _normalize_conv_padding(
         padding,
         explicit_paddings,
-        data_format,
-        dilations,
-        batch_dims,
-        groups,
-        name,
-        kwargs,
+        spatial_rank,
+        lhs_rank,
+        channels_first,
     )
-    pos = [x for x in (input, filter, *args) if x is not None]
-    return _wrap(_k_ops.conv(*[_to_tensor(a) for a in pos]))
+    cfg = ConvConfig(
+        window_strides=win_strides,
+        padding=pad_spec,
+        rhs_dilation=rhs_dil,
+        dimension_numbers=(lhs_spec, rhs_spec, lhs_spec),
+        feature_group_count=builtins.max(1, int(groups)),
+    )
+    conv_out = _to_tensor(as_operand(_msc_conv_general_dilated(lhs, rhs, cfg)))
+    if batch_prefix:
+        conv_out = _to_tensor(_k_ops.reshape(conv_out, (*batch_prefix, *_int_shape(conv_out)[1:])))
+    return _wrap_tensor(conv_out)
 
 
 def conv2d_backprop_filter_v2(
@@ -1676,10 +1788,9 @@ def make_tensor_proto(
             or `None` if `values is None`.
     """
     del verify_shape, allow_broadcast
-    if values is None:
-        return None
     t = constant(values, dtype=dtype, shape=shape)
-    assert t is not None
+    if t is None:
+        return None
     return {
         "values": _to_py_data(t),
         "dtype": t.dtype.name,
@@ -1766,23 +1877,51 @@ def one_hot(
     del name
     if indices is None:
         return None
-    t_idx = _to_tensor(indices)
-    d = max(1, int(depth))
-    on_f = float(on_value) if isinstance(on_value, (int, float, bool)) else 1.0
-    off_f = float(off_value) if isinstance(off_value, (int, float, bool)) else 0.0
-    flat_idx = _flatten_ints(_to_py_data(t_idx))
-    rows = [[on_f if (idx >= 0 and col == idx) else off_f for col in range(d)] for idx in flat_idx]
+    t_idx = _to_tensor(indices, dtype=DType.Int32)
+    d = builtins.max(1, int(depth))
     target_dtype = to_dtype(dtype) if dtype is not None else DType.Float32
-    res_t = _to_tensor(rows, dtype=target_dtype)
     idx_shape = _int_shape(t_idx)
     out_shape = (*idx_shape, d)
-    reshaped = _to_tensor(_k_ops.reshape(res_t, out_shape))
+
+    zero_i = _to_tensor(0, dtype=DType.Int32)
+    depth_i = _to_tensor(d, dtype=DType.Int32)
+    ge_zero = _to_tensor(_k_ops.greater_equal(t_idx, zero_i))
+    lt_depth = _to_tensor(_k_ops.less(t_idx, depth_i))
+    in_bounds = _to_tensor(_k_ops.logical_and(ge_zero, lt_depth))
+    zeros_idx = _to_tensor(_ops.zeros(idx_shape, dtype=DType.Int32.as_compiler_dtype))
+    safe_idx = _to_tensor(_k_ops.where(in_bounds, t_idx, zeros_idx))
+
+    if _tracer.is_tracing and _tracer.active_graph is not None:
+        oh_raw = dispatch_op(
+            "OneHot",
+            safe_idx,
+            depth_i,
+            _to_tensor([0.0, 1.0], dtype=DType.Float32),
+            axis=-1,
+        )
+        oh_nid = str(oh_raw.data.id) if isinstance(oh_raw.data, ProxyTensor) else ""
+        _tracer.active_graph.nodes[oh_nid].shape_metadata = out_shape
+        oh_raw = msc_core.Tensor(
+            data=ProxyTensor(oh_nid, out_shape, oh_raw.dtype.value),
+            config=TensorConfig(out_shape, oh_raw.dtype, oh_raw.device),
+        )
+    else:
+        oh_raw = _to_tensor(as_operand(_msc_one_hot(safe_idx, d)))
+
+    oh_cast = _to_tensor(oh_raw, dtype=target_dtype)
+    valid_mask = _to_tensor(_k_ops.expand_dims(_to_tensor(in_bounds, dtype=target_dtype), axis=-1))
+    masked_oh = _to_tensor(_k_ops.multiply(oh_cast, valid_mask))
+    on_t = _to_tensor(1.0 if on_value is None else on_value, dtype=target_dtype)
+    off_t = _to_tensor(0.0 if off_value is None else off_value, dtype=target_dtype)
+    scaled = _to_tensor(_k_ops.add(_k_ops.multiply(masked_oh, _k_ops.subtract(on_t, off_t)), off_t))
     if axis != -1 and axis != len(idx_shape):
         rank_out = len(out_shape)
-        norm_ax = max(0, min(rank_out - 2, axis if axis >= 0 else rank_out + axis))
-        perm = [*range(norm_ax), rank_out - 1, *range(norm_ax, rank_out - 1)]
-        reshaped = _to_tensor(_k_ops.transpose(reshaped, perm))
-    return _wrap_tensor(reshaped)
+        norm_ax = builtins.max(
+            0, builtins.min(rank_out - 2, axis if axis >= 0 else rank_out + axis)
+        )
+        perm = [*builtins.range(norm_ax), rank_out - 1, *builtins.range(norm_ax, rank_out - 1)]
+        scaled = _to_tensor(_k_ops.transpose(scaled, perm))
+    return _wrap_tensor(scaled)
 
 
 def pad(

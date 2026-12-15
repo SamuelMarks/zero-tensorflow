@@ -27,15 +27,29 @@ from zero_tensorflow._typing import (
 
 import ml_switcheroo_compiler
 import ml_switcheroo_compiler.ops as _msc_ops
-import ml_switcheroo_compiler.ops.shape.slicing as _msc_slicing
+import ml_switcheroo_compiler.ops.shape.indexing as _msc_indexing
+import ml_switcheroo_compiler.ops.shape.scatter as _msc_scatter
+from ml_switcheroo_compiler.backends.eager_registry import BackendArg
+from ml_switcheroo_compiler.backends.numpy.generator import NumpyGenerator
 from ml_switcheroo_compiler.core.config import config as _compiler_config
 from ml_switcheroo_compiler.core.dtype import DType as _MscDType
 from ml_switcheroo_compiler.core.shape import OpValue
 from ml_switcheroo_compiler.core.tensor import TensorConfig, ensure_tensor
 from ml_switcheroo_compiler.interpreter.evaluator import evaluate_graph
+from ml_switcheroo_compiler.ops.dispatcher import dispatch_multi_op, dispatch_op
 from ml_switcheroo_compiler.tracing import ProxyTensor
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
-from ml_switcheroo_ir import AttributeValue, LogicalGraph, LogicalNode
+from ml_switcheroo_ir import (
+    AttributeValue,
+    LogicalGraph,
+    LogicalNode,
+)
+from ml_switcheroo_ir import (
+    DType as _IrDType,
+)
+from ml_switcheroo_ir import (
+    TensorSpec as _IrTensorSpec,
+)
 
 from zero_keras import ops as _ops  # isort: skip
 from zero_keras.tensors import KerasTensor  # isort: skip
@@ -46,6 +60,167 @@ _SliceItem: TypeAlias = (
     "int | slice[int | None, int | None, int | None] | None | builtins.ellipsis | Tensor"
 )
 _SliceSpec: TypeAlias = "_SliceItem | builtins.tuple[_SliceItem, ...]"
+
+_VALID_IR_DTYPES: frozenset[str] = frozenset(m.value for m in _IrDType)
+_PURE_FUNCTIONAL_TRACE_DEPTH: int = 0
+_GRAPH_INPUT_FEEDS: dict[int, dict[str, OpValue]] = {}
+_ACTIVE_FUNCTION_CAPTURES: list[
+    builtins.tuple[
+        list[builtins.tuple[str, Variable]],
+        dict[int, builtins.tuple[Variable, str]],
+    ]
+] = []
+
+_ONNX_CODE_TO_DTYPE: dict[int, str] = {
+    1: "float32",
+    2: "uint8",
+    3: "int8",
+    4: "uint16",
+    5: "int16",
+    6: "int32",
+    7: "int64",
+    9: "bool",
+    10: "float16",
+    11: "float64",
+    12: "uint32",
+    13: "uint64",
+    16: "bfloat16",
+}
+
+_EVAL_OP_ALIASES: dict[str, str] = {
+    "GatherND": "GatherNd",
+    "ScatterND": "ScatterNd",
+    "LessOrEqual": "LessEqual",
+    "GreaterOrEqual": "GreaterEqual",
+}
+
+_BINARY_MINMAX_ALIASES: dict[str, str] = {
+    "Min": "Minimum",
+    "Max": "Maximum",
+}
+
+
+class _TfGraphEvalBackend(NumpyGenerator):
+    """NumPy graph interpreter backend adapter normalizing `ConvConfig` and ONNX op schemas."""
+
+    @classmethod
+    def execute_op(cls, op_type: str, *args: BackendArg, **kwargs: BackendArg) -> BackendArg:
+        """Execute an IR operation, unpacking `ConvConfig` and normalizing ONNX/TF schemas.
+
+        Args:
+            op_type: Canonical IR operation name.
+            *args: Positional operand buffers.
+            **kwargs: Operation attributes.
+
+        Returns:
+            BackendArg: Computed array or scalar buffer.
+        """
+        if op_type == "ConvGeneralDilated" and "config" in kwargs and len(args) == 2:
+            kw_conv = dict(kwargs)
+            cfg = kw_conv.pop("config")
+            return super().execute_op("ConvGeneralDilated", args[0], args[1], cfg, **kw_conv)
+        if (
+            op_type in ("Concat", "Concatenate")
+            and len(args) >= 1
+            and not isinstance(args[0], (builtins.list, builtins.tuple))
+        ):
+            return super().execute_op("Concatenate", builtins.list(args), **kwargs)
+        if op_type == "BroadcastTo" and len(args) == 1 and "shape" in kwargs:
+            return super().execute_op("BroadcastTo", args[0], kwargs["shape"])
+        if op_type == "Gather" and len(args) == 2:
+            return super().execute_op("Take", args[0], args[1], axis=kwargs.get("axis", 0))
+        if op_type == "OneHot" and len(args) == 3:
+            return super().execute_op("OneHot", args[0], args[1], **kwargs)
+        if op_type == "NonZero":
+            nz_tup = super().execute_op("Nonzero", *args)
+            return super().execute_op("Asarray", nz_tup, dtype="int64")
+        if op_type == "ScatterElements" and len(args) == 3:
+            base, idx, upd = args[0], args[1], args[2]
+            raw_ax = kwargs.get("axis", 0)
+            ax = (
+                int(raw_ax)
+                if isinstance(raw_ax, int) and not isinstance(raw_ax, builtins.bool)
+                else 0
+            )
+            base_sh = base.shape if isinstance(base, ArrayLikeProtocol) else ()
+            idx_sh = idx.shape if isinstance(idx, ArrayLikeProtocol) else ()
+            norm_ax = ax + len(base_sh) if ax < 0 else ax
+            need_move = norm_ax != 0 and len(base_sh) > 1
+            work_base = super().execute_op("Moveaxis", base, norm_ax, 0) if need_move else base
+            idx_rank = len(idx_sh)
+            upd_axes = [
+                *builtins.range(norm_ax, norm_ax + idx_rank),
+                *builtins.range(0, norm_ax),
+                *builtins.range(norm_ax + idx_rank, len(base_sh) + idx_rank - 1),
+            ]
+            work_upd = super().execute_op("Transpose", upd, axes=upd_axes) if need_move else upd
+            n_idx = max(1, math.prod(idx_sh))
+            work_base_sh = work_base.shape if isinstance(work_base, ArrayLikeProtocol) else ()
+            idx_2d = super().execute_op("Reshape", idx, (n_idx, 1))
+            upd_flat = super().execute_op("Reshape", work_upd, (n_idx, *work_base_sh[1:]))
+            scattered = super().execute_op("TensorScatterAdd", work_base, idx_2d, upd_flat)
+            return super().execute_op("Moveaxis", scattered, 0, norm_ax) if need_move else scattered
+        if op_type == "Reshape" and "orig_in_shape" in kwargs:
+            kw_res = dict(kwargs)
+            orig_in = kw_res.pop("orig_in_shape")
+            x_arr = args[0]
+            if (
+                isinstance(x_arr, ArrayLikeProtocol)
+                and builtins.list(x_arr.shape) == kw_res.get("shape")
+                and builtins.list(x_arr.shape) != orig_in
+            ):
+                kw_res["shape"] = orig_in
+            return super().execute_op("Reshape", *args, **kw_res)
+        if op_type == "Cast" and "to" in kwargs and "dtype" not in kwargs:
+            kw_cast = dict(kwargs)
+            raw_to = kw_cast.pop("to")
+            to_code = (
+                int(raw_to)
+                if isinstance(raw_to, int) and not isinstance(raw_to, builtins.bool)
+                else 1
+            )
+            kw_cast["dtype"] = _ONNX_CODE_TO_DTYPE.get(to_code, "float32")
+            return super().execute_op("Cast", *args, **kw_cast)
+        if op_type in ("Squeeze", "Unsqueeze", "ExpandDims") and "axes" in kwargs:
+            kw_ax = dict(kwargs)
+            raw_sq_axes = kw_ax.pop("axes")
+            kw_ax["axis"] = (
+                builtins.tuple(int(a) if isinstance(a, int) else 0 for a in raw_sq_axes)
+                if isinstance(raw_sq_axes, (builtins.list, builtins.tuple))
+                else raw_sq_axes
+            )
+            target_sq_op = "Squeeze" if op_type == "Squeeze" else "ExpandDims"
+            return super().execute_op(target_sq_op, *args, **kw_ax)
+        if op_type.startswith("Reduce"):
+            kw_red = dict(kwargs)
+            if "axes" in kw_red and "axis" not in kw_red:
+                raw_axes = kw_red.pop("axes")
+                kw_red["axis"] = (
+                    builtins.tuple(int(a) if isinstance(a, int) else 0 for a in raw_axes)
+                    if isinstance(raw_axes, (builtins.list, builtins.tuple))
+                    else raw_axes
+                )
+            if "keepdims" in kw_red:
+                kw_red["keepdims"] = builtins.bool(kw_red["keepdims"])
+            return super().execute_op(op_type, *args, **kw_red)
+        mapped_op = (
+            _BINARY_MINMAX_ALIASES[op_type]
+            if op_type in _BINARY_MINMAX_ALIASES and len(args) >= 2
+            else _EVAL_OP_ALIASES.get(op_type, op_type)
+        )
+        return super().execute_op(mapped_op, *args, **kwargs)
+
+
+def enter_pure_functional_trace() -> None:
+    """Increment the pure-functional module tracing depth to suppress state mutation nodes."""
+    global _PURE_FUNCTIONAL_TRACE_DEPTH
+    _PURE_FUNCTIONAL_TRACE_DEPTH += 1
+
+
+def exit_pure_functional_trace() -> None:
+    """Decrement the pure-functional module tracing depth."""
+    global _PURE_FUNCTIONAL_TRACE_DEPTH
+    _PURE_FUNCTIONAL_TRACE_DEPTH = max(0, _PURE_FUNCTIONAL_TRACE_DEPTH - 1)
 
 
 def _int_shape(t: ml_switcheroo_compiler.Tensor | KerasTensor | Tensor) -> IntTuple:
@@ -151,6 +326,76 @@ def _contains_traced_leaf(val: TensorOperand) -> builtins.bool:
     return False
 
 
+def _extract_flat_1d_list(tensor_obj: ml_switcheroo_compiler.Tensor) -> list[AttributeValue]:
+    """Extract a flat 1-D list of primitive scalar `AttributeValue`s from a concrete compiler tensor.
+
+    Args:
+        tensor_obj: Concrete compiler `Tensor` of rank `>= 1`.
+
+    Returns:
+        list[AttributeValue]: Flat 1-D list of scalar values suitable for ONNX `Constant`.
+    """
+    prev_tracing = _tracer.is_tracing
+    _tracer.is_tracing = False
+    prev_eager = _compiler_config.eager_mode
+    _compiler_config.eager_mode = True
+    try:
+        raveled = ensure_tensor(_ops.ravel(tensor_obj))
+        count = (
+            raveled.shape[0] if len(raveled.shape) > 0 and isinstance(raveled.shape[0], int) else 0
+        )
+        out: list[AttributeValue] = []
+        for idx in range(count):
+            el = ensure_tensor(_ops.get_item(raveled, idx))
+            raw_item = el.data.item() if isinstance(el.data, ArrayLikeProtocol) else el.data
+            out.append(_to_attribute_value(raw_item))
+        return out
+    finally:
+        _compiler_config.eager_mode = prev_eager
+        _tracer.is_tracing = prev_tracing
+
+
+def _extract_scalar_or_1d_attr(tensor_obj: ml_switcheroo_compiler.Tensor) -> AttributeValue:
+    """Extract a scalar or 1-D list `AttributeValue` from a rank-0 or rank-1 concrete compiler tensor.
+
+    Args:
+        tensor_obj: Concrete compiler `Tensor` of rank `0` or `1`.
+
+    Returns:
+        AttributeValue: Scalar or 1-D list attribute payload.
+    """
+    shape = _int_shape(tensor_obj)
+    if len(shape) == 0:
+        raw_scalar = (
+            tensor_obj.data.item()
+            if isinstance(tensor_obj.data, ArrayLikeProtocol)
+            else tensor_obj.data
+        )
+        return _to_attribute_value(raw_scalar)
+    return _extract_flat_1d_list(tensor_obj)
+
+
+def _unwrap_nested_operand(val: Tensor | TensorOperand) -> OpValue:
+    """Recursively unwrap `Tensor` elements inside nested sequences without calling `.tolist()`.
+
+    Args:
+        val: Candidate `Tensor`, scalar, or nested sequence.
+
+    Returns:
+        OpValue: Raw compiler/backend operand or nested list of operands.
+    """
+    if isinstance(val, Tensor):
+        t = _to_tensor(val)
+        return t.data
+    if isinstance(val, ml_switcheroo_compiler.Tensor):
+        return val.data
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+        return [_unwrap_nested_operand(item) for item in val]
+    if isinstance(val, (int, float, builtins.bool, str, bytes, complex)) or val is None:
+        return val
+    return _to_tensor(val).data
+
+
 def _to_tensor(
     x: Tensor | TensorOperand,
     dtype: DTypeLike | TensorOperand = None,
@@ -190,17 +435,22 @@ def _to_tensor(
         if dtype is not None:
             target_msc_dt = to_dtype(dtype).as_compiler_dtype
             if unwrapped.dtype != target_msc_dt:
-                unwrapped = _msc_ops.cast(unwrapped, target_msc_dt)
+                unwrapped = ensure_tensor(_ops.cast(unwrapped, target_msc_dt.value))
         if _tracer.is_tracing and not isinstance(unwrapped.data, ProxyTensor):
-            graph_id = id(_tracer.active_graph)
+            active_graph = _tracer.active_graph
+            graph_id = id(active_graph)
             traced_map = original_tensor._traced_node_ids if original_tensor is not None else None
             if (
                 traced_map is not None
                 and graph_id in traced_map
-                and _tracer.active_graph is not None
-                and str(traced_map[graph_id]) in _tracer.active_graph.nodes
+                and active_graph is not None
+                and (
+                    str(traced_map[graph_id]) in active_graph.nodes
+                    or str(traced_map[graph_id]) in active_graph.inputs
+                )
             ):
                 out_id = str(traced_map[graph_id])
+                _tracer.constant_cache[id(unwrapped.data)] = out_id
                 pt = ProxyTensor(
                     id=out_id,
                     shape=_int_shape(unwrapped),
@@ -215,19 +465,89 @@ def _to_tensor(
                     ),
                 )
 
-            out_id = str(uuid.uuid4())
-            node = LogicalNode(
-                id=out_id,
-                op_type="Constant",
-                attributes={"value": _extract_constant_value(unwrapped.data)},
-                shape_metadata=_int_shape(unwrapped),
-            )
-            _tracer.add_node(node)
+            shape_tup = _int_shape(unwrapped)
+            if isinstance(original_tensor, Variable) and active_graph is not None:
+                out_id = f"var_{uuid.uuid4().hex[:8]}"
+                active_graph.inputs.append(out_id)
+                dt_str = unwrapped.dtype.value
+                ir_dt = _IrDType(dt_str) if dt_str in _VALID_IR_DTYPES else _IrDType("float32")
+                active_graph.input_specs[out_id] = _IrTensorSpec(shape=shape_tup, dtype=ir_dt)
+                _GRAPH_INPUT_FEEDS.setdefault(graph_id, {})[out_id] = unwrapped.data
+                _tracer.constant_cache[id(unwrapped.data)] = out_id
+                original_tensor._traced_node_ids[graph_id] = out_id
+                if _ACTIVE_FUNCTION_CAPTURES:
+                    _ACTIVE_FUNCTION_CAPTURES[-1][0].append((out_id, original_tensor))
+                pt = ProxyTensor(
+                    id=out_id,
+                    shape=shape_tup,
+                    dtype=dt_str,
+                )
+                return ml_switcheroo_compiler.Tensor(
+                    data=pt,
+                    config=TensorConfig(
+                        shape=unwrapped.shape,
+                        dtype=unwrapped.dtype,
+                        device=unwrapped.device,
+                    ),
+                )
+
+            if len(shape_tup) <= 1:
+                out_id = str(uuid.uuid4())
+                node = LogicalNode(
+                    id=out_id,
+                    op_type="Constant",
+                    domain="ai.onnx",
+                    inputs=[],
+                    outputs=[out_id],
+                    attributes={"value": _extract_scalar_or_1d_attr(unwrapped)},
+                    shape_metadata=shape_tup,
+                )
+                _tracer.add_node(node)
+            else:
+                flat_vals = _extract_flat_1d_list(unwrapped)
+                flat_id = f"const_flat_{uuid.uuid4().hex[:8]}"
+                sh_id = f"const_shape_{uuid.uuid4().hex[:8]}"
+                out_id = str(uuid.uuid4())
+                _tracer.add_node(
+                    LogicalNode(
+                        id=flat_id,
+                        op_type="Constant",
+                        domain="ai.onnx",
+                        inputs=[],
+                        outputs=[flat_id],
+                        attributes={"value": flat_vals},
+                        shape_metadata=(len(flat_vals),),
+                    )
+                )
+                _tracer.add_node(
+                    LogicalNode(
+                        id=sh_id,
+                        op_type="Constant",
+                        domain="ai.onnx",
+                        inputs=[],
+                        outputs=[sh_id],
+                        attributes={"value": builtins.list(shape_tup)},
+                        shape_metadata=(len(shape_tup),),
+                    )
+                )
+                _tracer.add_node(
+                    LogicalNode(
+                        id=out_id,
+                        op_type="Reshape",
+                        domain="ai.onnx",
+                        inputs=[flat_id, sh_id],
+                        outputs=[out_id],
+                        attributes={},
+                        shape_metadata=shape_tup,
+                    )
+                )
+
+            _tracer.constant_cache[id(unwrapped.data)] = out_id
             if traced_map is not None:
                 traced_map[graph_id] = out_id
             pt = ProxyTensor(
                 id=out_id,
-                shape=_int_shape(unwrapped),
+                shape=shape_tup,
                 dtype=unwrapped.dtype.value,
             )
             return ml_switcheroo_compiler.Tensor(
@@ -260,13 +580,19 @@ def _to_tensor(
 
     dt_opt = to_dtype(dtype).as_compiler_dtype if dtype is not None else None
     if isinstance(unwrapped, ArrayLikeProtocol):
-        return _to_tensor(unwrapped.tolist(), dtype=dtype)
+        cand_arr = ensure_tensor(_msc_ops.asarray(unwrapped, dtype=dt_opt))
+        if cand_arr.shape != unwrapped.shape:
+            return _to_tensor(unwrapped.tolist(), dtype=dtype)
+        return _to_tensor(cand_arr, dtype=dtype)
     if isinstance(unwrapped, NumpyConvertibleProtocol):
         np_out = unwrapped.numpy()
         if isinstance(np_out, ml_switcheroo_compiler.Tensor):
             return _to_tensor(np_out, dtype=dtype)
         if isinstance(np_out, ArrayLikeProtocol):
-            return _to_tensor(np_out.tolist(), dtype=dtype)
+            cand_np = ensure_tensor(_msc_ops.asarray(np_out, dtype=dt_opt))
+            if cand_np.shape != np_out.shape:
+                return _to_tensor(np_out.tolist(), dtype=dtype)
+            return _to_tensor(cand_np, dtype=dtype)
         if isinstance(np_out, (int, float, builtins.bool, complex, str, bytes, Sequence)):
             return _to_tensor(as_operand(np_out), dtype=dtype)
     if isinstance(unwrapped, ValuesHolderProtocol):
@@ -277,18 +603,18 @@ def _to_tensor(
         return _to_tensor(ensure_tensor(_msc_ops.array(unwrapped, dtype=dt_opt)), dtype=dtype)
     if isinstance(unwrapped, Sequence):
         if _tracer.is_tracing and len(unwrapped) > 0 and _contains_traced_leaf(unwrapped):
-            return ensure_tensor(
-                _ops.stack([_to_tensor(item, dtype=dtype) for item in unwrapped], axis=0)
-            )
+            expanded_items = [
+                _to_tensor(_ops.expand_dims(_to_tensor(item, dtype=dtype), axis=0))
+                for item in unwrapped
+            ]
+            return ensure_tensor(_ops.concatenate(expanded_items, axis=0))
         prev_tracing = _tracer.is_tracing
         _tracer.is_tracing = False
         prev_eager = _compiler_config.eager_mode
         _compiler_config.eager_mode = True
         try:
-            nested_tensors = [
-                _wrap_tensor(_to_tensor(item, dtype=dtype)).tolist() for item in unwrapped
-            ]
-            concrete_arr = ensure_tensor(_msc_ops.array(nested_tensors, dtype=dt_opt))
+            raw_nested = _unwrap_nested_operand(unwrapped)
+            concrete_arr = ensure_tensor(_msc_ops.array(raw_nested, dtype=dt_opt))
         finally:
             _compiler_config.eager_mode = prev_eager
             _tracer.is_tracing = prev_tracing
@@ -328,14 +654,37 @@ def _wrap_tensor(x: Tensor | TensorOperand) -> Tensor:
     return x if isinstance(x, Tensor) else Tensor(x)
 
 
-def _is_bool_tensor(val: Tensor) -> TypeGuard[builtins.bool]:
+def _wrap_bool_tensor(x: Tensor | TensorOperand) -> Tensor:
+    """Wrap `x` as a `Tensor` and force boolean `TensorConfig`/`ProxyTensor` metadata when traced.
+
+    Args:
+        x: Input comparison or logical result.
+
+    Returns:
+        Tensor: Wrapped boolean `Tensor` instance.
+    """
+    out = _wrap_tensor(x)
+    if out._tensor is not None and isinstance(out._tensor.data, ProxyTensor):
+        pt = out._tensor.data
+        out._tensor = ml_switcheroo_compiler.Tensor(
+            data=ProxyTensor(id=pt.id, shape=pt.shape, dtype=_MscDType.Bool),
+            config=TensorConfig(
+                shape=out._tensor.shape,
+                dtype=_MscDType.Bool,
+                device=out._tensor.device,
+            ),
+        )
+    return out
+
+
+def _is_bool_tensor(val: Tensor | None) -> TypeGuard[builtins.bool]:
     """Narrow a boolean `Tensor` comparison result for `object.__eq__` compatibility.
 
     Args:
-        val: Boolean `Tensor` returned by an equality or inequality operation.
+        val: Optional boolean `Tensor` returned by an equality or inequality operation.
 
     Returns:
-        bool: Always `True` when `val` is a `Tensor` instance.
+        bool: `True` when `val` is a `Tensor` instance, `False` when `None`.
     """
     return isinstance(val, Tensor)
 
@@ -349,26 +698,9 @@ def _is_numpy_result(
         val: Underlying eager tensor data.
 
     Returns:
-        bool: Always `True` for materialized eager data.
+        bool: `True` for materialized eager data or `None`, `False` when symbolic.
     """
     return isinstance(val, (int, float, builtins.bool, complex, ArrayLikeProtocol)) or val is None
-
-
-def _flatten_bool_mask(mask_data: NestedTensorData) -> list[builtins.bool]:
-    """Flatten nested boolean mask data into a 1-D list of booleans.
-
-    Args:
-        mask_data: Nested list or scalar boolean mask value.
-
-    Returns:
-        list[bool]: Flattened boolean flags.
-    """
-    if isinstance(mask_data, list):
-        out: list[builtins.bool] = []
-        for item in mask_data:
-            out.extend(_flatten_bool_mask(item))
-        return out
-    return [builtins.bool(mask_data)]
 
 
 class _TensorRef:
@@ -603,33 +935,37 @@ class Tensor:
             float | int | bool | complex | list[float]: Materialized array or constant value.
 
         Raises:
-            ValueError: If called on an unmaterialized symbolic traced tensor.
+            ValueError: If called on an uninitialized or unmaterialized symbolic traced tensor.
         """
         if self._tensor is not None and isinstance(self._tensor.data, ProxyTensor):
             current_graph = _tracer.active_graph or self._origin_graph
+            has_resolved = False
+            resolved_val: OpValue = None
             if current_graph is not None and self._tensor.data.id in current_graph.nodes:
                 node = current_graph.nodes[self._tensor.data.id]
                 if node.op_type == "Constant":
-                    val = node.attributes.get("value")
-                    if _is_numpy_result(val):
-                        return val
+                    resolved_val = node.attributes.get("value")
+                    has_resolved = True
                 elif node.inputs:
                     prev_outputs = builtins.list(current_graph.outputs)
                     prev_tracing = _tracer.is_tracing
                     _tracer.is_tracing = False
                     current_graph.outputs = [self._tensor.data.id]
                     try:
-                        evaluated = evaluate_graph(current_graph, {})
+                        feeds = _GRAPH_INPUT_FEEDS.get(id(current_graph), {})
+                        evaluated = evaluate_graph(
+                            current_graph, feeds, backend=_TfGraphEvalBackend
+                        )
                     finally:
                         current_graph.outputs = prev_outputs
                         _tracer.is_tracing = prev_tracing
-                    eval_val = evaluated[self._tensor.data.id]
-                    assert _is_numpy_result(eval_val)
-                    return eval_val
+                    resolved_val = evaluated[self._tensor.data.id]
+                    has_resolved = True
+            if has_resolved and _is_numpy_result(resolved_val):
+                return resolved_val
             raise ValueError("Cannot call array conversion on a traced tensor")
-        data = self._tensor.data if self._tensor is not None else None
-        assert _is_numpy_result(data)
-        return data
+        data: OpValue = self._tensor.data if self._tensor is not None else None
+        return data if _is_numpy_result(data) else 0.0
 
     def tolist(self) -> NestedTensorData:
         """Convert the tensor contents into nested Python lists or a Python scalar.
@@ -643,7 +979,7 @@ class Tensor:
         return arr
 
     def __getitem__(self, idx: _SliceSpec) -> Tensor:
-        """Index or slice the tensor using integers, slices, `None`, `...`, or boolean `Tensor`s.
+        """Index or slice the tensor using integers, slices, `None`, `...`, or `Tensor` indices/masks.
 
         Args:
             idx: Index, slice, boolean mask `Tensor`, or tuple of slice items.
@@ -652,73 +988,39 @@ class Tensor:
             Tensor: Sliced or indexed `Tensor`.
         """
         if isinstance(idx, Tensor) and idx.dtype == _dtypes.bool:
-            prev_tracing = _tracer.is_tracing
-            _tracer.is_tracing = False
-            try:
-                mask_dims = idx.ndim
-                flat_mask = _flatten_bool_mask(idx.tolist())
-                true_indices = [i for i, flag in enumerate(flat_mask) if flag]
-                dt_val = self.dtype.value
-                if self.ndim == 0:
-                    return (
-                        _wrap_tensor(_ops.reshape(_to_tensor(self), (1,)))
-                        if true_indices
-                        else _wrap_tensor(_ops.zeros((0,), dtype=dt_val))
-                    )
-                trailing = self.shape[mask_dims:]
-                if not true_indices:
-                    return _wrap_tensor(_ops.zeros((0, *trailing), dtype=dt_val))
-                reshaped = (
-                    _ops.reshape(_to_tensor(self), (-1, *trailing))
-                    if mask_dims > 1
-                    else _to_tensor(self)
-                )
-                return _wrap_tensor(_ops.take(reshaped, true_indices, axis=0))
-            finally:
-                _tracer.is_tracing = prev_tracing
+            if _tracer.is_tracing:
+                nz_traced = dispatch_op("NonZero", _to_tensor(idx))
+                coords_traced = _to_tensor(_ops.transpose(nz_traced, (1, 0)))
+                return _wrap_tensor(dispatch_op("GatherND", _to_tensor(self), coords_traced))
+            if self.ndim == 0:
+                self_1d = _to_tensor(_ops.reshape(_to_tensor(self), (1,)))
+                mask_1d = _to_tensor(_ops.reshape(_to_tensor(idx), (1,)))
+                raw_nz0 = dispatch_multi_op("Nonzero", mask_1d)
+                nz0 = raw_nz0[0] if isinstance(raw_nz0, builtins.tuple) else raw_nz0
+                return _wrap_tensor(_ops.take(self_1d, nz0, axis=0))
+            raw_nz = dispatch_multi_op("Nonzero", _to_tensor(idx))
+            nz_cols = builtins.list(raw_nz) if isinstance(raw_nz, builtins.tuple) else [raw_nz]
+            coords = _to_tensor(_ops.cast(_ops.stack(nz_cols, axis=-1), "int32"))
+            trailing = self.shape[idx.ndim :]
+            if len(coords.shape) > 0 and coords.shape[0] == 0:
+                return _wrap_tensor(_ops.zeros((0, *trailing), dtype=self.dtype.value))
+            return _wrap_tensor(as_operand(_msc_indexing.gather_nd(_to_tensor(self), coords)))
 
         items: builtins.tuple[_SliceItem, ...] = idx if isinstance(idx, builtins.tuple) else (idx,)
-        if self.ndim == 0 and items == (0,):
+        if not _tracer.is_tracing and self.ndim == 0 and items == (0,):
             return self
 
-        num_real_axes = sum(1 for it in items if it is not None and it is not Ellipsis)
-        expanded: list[int | slice[int | None, int | None, int | None] | None] = []
-        for it in items:
-            if it is Ellipsis:
-                fill_count = max(0, self.ndim - num_real_axes)
-                expanded.extend([slice(None, None, None)] * fill_count)
-                num_real_axes += fill_count
-            elif isinstance(it, Tensor):
-                raw_idx = it.tolist()
-                expanded.append(int(raw_idx) if isinstance(raw_idx, (int, float)) else 0)
-            else:
-                expanded.append(it)
-
-        prev_tracing = _tracer.is_tracing
-        _tracer.is_tracing = False
-        try:
-            cur = _to_tensor(self)
-            axis = 0
-            for step_item in expanded:
-                if step_item is None:
-                    cur = _to_tensor(_ops.expand_dims(cur, axis=axis))
-                    axis += 1
-                elif isinstance(step_item, slice):
-                    cur = ensure_tensor(
-                        _msc_slicing.slice(
-                            cur,
-                            axis=axis,
-                            start=step_item.start,
-                            end=step_item.stop,
-                            step=step_item.step,
-                        )
-                    )
-                    axis += 1
-                else:
-                    cur = _to_tensor(_ops.take(cur, step_item, axis=axis))
-            return _wrap_tensor(cur)
-        finally:
-            _tracer.is_tracing = prev_tracing
+        base = _to_tensor(self)
+        raw_key: OpValue = (
+            _to_tensor(idx)
+            if isinstance(idx, Tensor)
+            else (
+                builtins.tuple(_to_tensor(it) if isinstance(it, Tensor) else it for it in idx)
+                if isinstance(idx, builtins.tuple)
+                else idx
+            )
+        )
+        return _wrap_tensor(base[raw_key])
 
     def __iter__(self) -> Iterator[Tensor]:
         """Iterate over the first dimension of an eager tensor.
@@ -885,7 +1187,7 @@ class Tensor:
             Tensor: Bitwise/logical AND tensor.
         """
         if self.dtype == _dtypes.bool:
-            return _wrap_tensor(_ops.logical_and(_to_tensor(self), _to_tensor(other)))
+            return _wrap_bool_tensor(_ops.logical_and(_to_tensor(self), _to_tensor(other)))
         return _wrap_tensor(_msc_ops.bitwise_and(_to_tensor(self), _to_tensor(other)))
 
     def __rand__(self, other: Tensor | TensorOperand) -> Tensor:
@@ -898,7 +1200,7 @@ class Tensor:
             Tensor: Bitwise/logical AND tensor.
         """
         if self.dtype == _dtypes.bool:
-            return _wrap_tensor(_ops.logical_and(_to_tensor(other), _to_tensor(self)))
+            return _wrap_bool_tensor(_ops.logical_and(_to_tensor(other), _to_tensor(self)))
         return _wrap_tensor(_msc_ops.bitwise_and(_to_tensor(other), _to_tensor(self)))
 
     def __or__(self, other: Tensor | TensorOperand) -> Tensor:
@@ -911,7 +1213,7 @@ class Tensor:
             Tensor: Bitwise/logical OR tensor.
         """
         if self.dtype == _dtypes.bool:
-            return _wrap_tensor(_ops.logical_or(_to_tensor(self), _to_tensor(other)))
+            return _wrap_bool_tensor(_ops.logical_or(_to_tensor(self), _to_tensor(other)))
         return _wrap_tensor(_msc_ops.bitwise_or(_to_tensor(self), _to_tensor(other)))
 
     def __ror__(self, other: Tensor | TensorOperand) -> Tensor:
@@ -924,7 +1226,7 @@ class Tensor:
             Tensor: Bitwise/logical OR tensor.
         """
         if self.dtype == _dtypes.bool:
-            return _wrap_tensor(_ops.logical_or(_to_tensor(other), _to_tensor(self)))
+            return _wrap_bool_tensor(_ops.logical_or(_to_tensor(other), _to_tensor(self)))
         return _wrap_tensor(_msc_ops.bitwise_or(_to_tensor(other), _to_tensor(self)))
 
     def __xor__(self, other: Tensor | TensorOperand) -> Tensor:
@@ -937,7 +1239,7 @@ class Tensor:
             Tensor: Bitwise/logical XOR tensor.
         """
         if self.dtype == _dtypes.bool:
-            return _wrap_tensor(_ops.logical_xor(_to_tensor(self), _to_tensor(other)))
+            return _wrap_bool_tensor(_ops.logical_xor(_to_tensor(self), _to_tensor(other)))
         return _wrap_tensor(_msc_ops.bitwise_xor(_to_tensor(self), _to_tensor(other)))
 
     def __rxor__(self, other: Tensor | TensorOperand) -> Tensor:
@@ -950,7 +1252,7 @@ class Tensor:
             Tensor: Bitwise/logical XOR tensor.
         """
         if self.dtype == _dtypes.bool:
-            return _wrap_tensor(_ops.logical_xor(_to_tensor(other), _to_tensor(self)))
+            return _wrap_bool_tensor(_ops.logical_xor(_to_tensor(other), _to_tensor(self)))
         return _wrap_tensor(_msc_ops.bitwise_xor(_to_tensor(other), _to_tensor(self)))
 
     def __invert__(self) -> Tensor:
@@ -960,7 +1262,7 @@ class Tensor:
             Tensor: Inverted tensor.
         """
         if self.dtype == _dtypes.bool:
-            return _wrap_tensor(_ops.logical_not(_to_tensor(self)))
+            return _wrap_bool_tensor(_ops.logical_not(_to_tensor(self)))
         return _wrap_tensor(_msc_ops.bitwise_not(_to_tensor(self)))
 
     def __lshift__(self, other: Tensor | TensorOperand) -> Tensor:
@@ -1060,29 +1362,32 @@ class Tensor:
         Returns:
             bool: Boolean equality tensor.
         """
-        if (
-            not isinstance(
-                other,
-                (
-                    Tensor,
-                    ml_switcheroo_compiler.Tensor,
-                    ProxyTensor,
-                    ArrayLikeProtocol,
-                    int,
-                    float,
-                    builtins.bool,
-                    complex,
-                    str,
-                    bytes,
-                    Sequence,
-                ),
+        candidate: Tensor | None = (
+            None
+            if (
+                not isinstance(
+                    other,
+                    (
+                        Tensor,
+                        ml_switcheroo_compiler.Tensor,
+                        ProxyTensor,
+                        ArrayLikeProtocol,
+                        int,
+                        float,
+                        builtins.bool,
+                        complex,
+                        str,
+                        bytes,
+                        Sequence,
+                    ),
+                )
+                and other is not None
             )
-            and other is not None
-        ):
-            return False
-        res = _wrap_tensor(_ops.equal(_to_tensor(self), _to_tensor(other)))
-        assert _is_bool_tensor(res)
-        return res
+            else _wrap_bool_tensor(_ops.equal(_to_tensor(self), _to_tensor(other)))
+        )
+        if _is_bool_tensor(candidate):
+            return candidate
+        return False
 
     def __ne__(self, other: _EqT) -> builtins.bool:
         """Compute element-wise inequality `self != other`.
@@ -1093,29 +1398,32 @@ class Tensor:
         Returns:
             bool: Boolean inequality tensor.
         """
-        if (
-            not isinstance(
-                other,
-                (
-                    Tensor,
-                    ml_switcheroo_compiler.Tensor,
-                    ProxyTensor,
-                    ArrayLikeProtocol,
-                    int,
-                    float,
-                    builtins.bool,
-                    complex,
-                    str,
-                    bytes,
-                    Sequence,
-                ),
+        candidate: Tensor | None = (
+            None
+            if (
+                not isinstance(
+                    other,
+                    (
+                        Tensor,
+                        ml_switcheroo_compiler.Tensor,
+                        ProxyTensor,
+                        ArrayLikeProtocol,
+                        int,
+                        float,
+                        builtins.bool,
+                        complex,
+                        str,
+                        bytes,
+                        Sequence,
+                    ),
+                )
+                and other is not None
             )
-            and other is not None
-        ):
-            return True
-        res = _wrap_tensor(_ops.not_equal(_to_tensor(self), _to_tensor(other)))
-        assert _is_bool_tensor(res)
-        return res
+            else _wrap_bool_tensor(_ops.not_equal(_to_tensor(self), _to_tensor(other)))
+        )
+        if _is_bool_tensor(candidate):
+            return candidate
+        return True
 
     def __lt__(self, other: Tensor | TensorOperand) -> Tensor:
         """Compute element-wise less-than `self < other`.
@@ -1126,7 +1434,7 @@ class Tensor:
         Returns:
             Tensor: Boolean comparison tensor.
         """
-        return _wrap_tensor(_ops.less(_to_tensor(self), _to_tensor(other)))
+        return _wrap_bool_tensor(_ops.less(_to_tensor(self), _to_tensor(other)))
 
     def __le__(self, other: Tensor | TensorOperand) -> Tensor:
         """Compute element-wise less-than-or-equal `self <= other`.
@@ -1137,7 +1445,7 @@ class Tensor:
         Returns:
             Tensor: Boolean comparison tensor.
         """
-        return _wrap_tensor(_ops.less_equal(_to_tensor(self), _to_tensor(other)))
+        return _wrap_bool_tensor(_ops.less_equal(_to_tensor(self), _to_tensor(other)))
 
     def __gt__(self, other: Tensor | TensorOperand) -> Tensor:
         """Compute element-wise greater-than `self > other`.
@@ -1148,7 +1456,7 @@ class Tensor:
         Returns:
             Tensor: Boolean comparison tensor.
         """
-        return _wrap_tensor(_ops.greater(_to_tensor(self), _to_tensor(other)))
+        return _wrap_bool_tensor(_ops.greater(_to_tensor(self), _to_tensor(other)))
 
     def __ge__(self, other: Tensor | TensorOperand) -> Tensor:
         """Compute element-wise greater-than-or-equal `self >= other`.
@@ -1159,7 +1467,7 @@ class Tensor:
         Returns:
             Tensor: Boolean comparison tensor.
         """
-        return _wrap_tensor(_ops.greater_equal(_to_tensor(self), _to_tensor(other)))
+        return _wrap_bool_tensor(_ops.greater_equal(_to_tensor(self), _to_tensor(other)))
 
     def __bool__(self) -> builtins.bool:
         """Convert a scalar eager tensor to a Python boolean.
@@ -1194,54 +1502,6 @@ class Tensor:
         if len(self.shape) == 0:
             raise TypeError("Scalar tensor has no `len()`")
         return self.shape[0]
-
-
-def _apply_scatter_1d(
-    base: list[NestedTensorData],
-    indices: NestedTensorData,
-    updates: NestedTensorData,
-    mode: str,
-) -> list[NestedTensorData]:
-    """Apply 1-D or coordinate scatter updates onto `base` according to `mode`.
-
-    Args:
-        base: Mutable top-level Python list from variable tensor.
-        indices: Index scalar or nested list of indices.
-        updates: Update scalar or nested list of updates.
-        mode: Scatter mode (`'update'`, `'add'`, or `'sub'`).
-
-    Returns:
-        list[NestedTensorData]: Updated list.
-    """
-    idx_list: list[int] = (
-        [indices]
-        if isinstance(indices, int)
-        else [
-            entry if isinstance(entry, int) else (entry[0] if isinstance(entry[0], int) else 0)
-            for entry in indices
-            if isinstance(entry, int) or (isinstance(entry, list) and bool(entry))
-        ]
-        if isinstance(indices, list)
-        else []
-    )
-    upd_list: list[NestedTensorData] = updates if isinstance(updates, list) else [updates]
-    for target_idx, upd_val in zip(idx_list, upd_list, strict=False):
-        cur_val = base[target_idx]
-        if (
-            mode == "add"
-            and isinstance(cur_val, (int, float))
-            and isinstance(upd_val, (int, float))
-        ):
-            base[target_idx] = cur_val + upd_val
-        elif (
-            mode == "sub"
-            and isinstance(cur_val, (int, float))
-            and isinstance(upd_val, (int, float))
-        ):
-            base[target_idx] = cur_val - upd_val
-        else:
-            base[target_idx] = upd_val
-    return base
 
 
 class _ValueDescriptor:
@@ -1369,27 +1629,84 @@ class Variable(Tensor):
 
     value = _ValueDescriptor()
 
-    def _record_traced_mutation(self, op_type: str) -> None:
-        """Record a variable mutation operation in the active `LogicalGraph` when tracing.
+    def _rebind_tensor(self, new_tensor: ml_switcheroo_compiler.Tensor) -> None:
+        """Rebind `self._tensor` directly without emitting traced state mutation nodes.
 
         Args:
-            op_type: IR operation type name.
+            new_tensor: Replacement compiler `Tensor` (concrete or symbolic `ProxyTensor`).
         """
-        if _tracer.is_tracing and _tracer.active_graph is not None and self._tensor is not None:
-            graph = _tracer.active_graph
-            nid = f"{op_type.lower()}_{uuid.uuid4().hex[:8]}"
-            graph.nodes[nid] = LogicalNode(
+        self._tensor = new_tensor
+
+    def _emit_traced_state_op(
+        self,
+        state_op: str,
+        rhs_operand: Tensor | TensorOperand,
+        graph: LogicalGraph,
+    ) -> Tensor:
+        """Emit a connected `ml.switcheroo.state` node (or pure functional update) during tracing.
+
+        Args:
+            state_op: Canonical state op (`'Assign'`, `'AssignAdd'`, or `'AssignSub'`).
+            rhs_operand: Assigned value or delta operand.
+            graph: Active traced `LogicalGraph`.
+
+        Returns:
+            Tensor: Symbolic `Tensor` representing the updated variable value.
+        """
+        cur_t = _to_tensor(self)
+        rhs_t = _to_tensor(rhs_operand, dtype=self.dtype)
+        if _PURE_FUNCTIONAL_TRACE_DEPTH > 0:
+            if state_op == "AssignAdd":
+                next_t = _to_tensor(_ops.add(cur_t, rhs_t), dtype=self.dtype)
+            elif state_op == "AssignSub":
+                next_t = _to_tensor(_ops.subtract(cur_t, rhs_t), dtype=self.dtype)
+            else:
+                next_t = rhs_t
+            if self._constraint is not None:
+                next_t = _to_tensor(self._constraint(_wrap_tensor(next_t)), dtype=self.dtype)
+            self._rebind_tensor(next_t)
+            next_nid = str(next_t.data.id) if isinstance(next_t.data, ProxyTensor) else ""
+            self._traced_node_ids[id(graph)] = next_nid
+            return _wrap_tensor(next_t)
+
+        if self._constraint is not None:
+            if state_op == "AssignAdd":
+                constrained_in = _wrap_tensor(_ops.add(cur_t, rhs_t))
+            elif state_op == "AssignSub":
+                constrained_in = _wrap_tensor(_ops.subtract(cur_t, rhs_t))
+            else:
+                constrained_in = _wrap_tensor(rhs_t)
+            rhs_t = _to_tensor(self._constraint(constrained_in), dtype=self.dtype)
+            state_op = "Assign"
+
+        var_nid = str(cur_t.data.id) if isinstance(cur_t.data, ProxyTensor) else ""
+        val_nid = str(rhs_t.data.id) if isinstance(rhs_t.data, ProxyTensor) else ""
+        nid = f"{state_op.lower()}_{uuid.uuid4().hex[:8]}"
+        out_shape = self.shape
+        _tracer.add_node(
+            LogicalNode(
                 id=nid,
-                op_type="Constant",
-                inputs=[],
-                attributes={
-                    "value": _extract_constant_value(self._tensor.data),
-                    "variable_op": op_type,
-                    "variable_name": self.name,
-                },
-                shape_metadata=self.shape,
+                op_type=state_op,
+                domain="ml.switcheroo.state",
+                inputs=[var_nid, val_nid],
+                outputs=[nid],
+                attributes={"variable_name": self.name},
+                shape_metadata=out_shape,
             )
-            self._traced_node_ids[id(graph)] = nid
+        )
+        self._traced_node_ids[id(graph)] = nid
+        if _ACTIVE_FUNCTION_CAPTURES:
+            _ACTIVE_FUNCTION_CAPTURES[-1][1][id(self)] = (self, nid)
+        dt_comp = self.dtype.as_compiler_dtype
+        proxy_t = ml_switcheroo_compiler.Tensor(
+            data=ProxyTensor(id=nid, shape=out_shape, dtype=dt_comp.value),
+            config=TensorConfig(
+                shape=out_shape,
+                dtype=dt_comp,
+                device=_compiler_config.default_device,
+            ),
+        )
+        return _wrap_tensor(proxy_t)
 
     def read_value(self) -> Tensor:
         """Return a `Tensor` snapshot of the current variable value.
@@ -1397,6 +1714,8 @@ class Variable(Tensor):
         Returns:
             Tensor: Current variable value as a `Tensor`.
         """
+        if _tracer.is_tracing and _tracer.active_graph is not None:
+            return _wrap_tensor(_to_tensor(self))
         return Tensor(self._tensor)
 
     def initialized_value(self) -> Tensor:
@@ -1511,16 +1830,13 @@ class Variable(Tensor):
             Variable | Tensor: Updated variable (`self`) or `Tensor` snapshot.
         """
         del use_locking, name
-        prev_tracing = _tracer.is_tracing
-        _tracer.is_tracing = False
-        try:
-            target_val: Tensor | TensorOperand = (
-                self._constraint(_wrap_tensor(value)) if self._constraint is not None else value
-            )
-            self._tensor = _to_tensor(target_val, dtype=self.dtype)
-        finally:
-            _tracer.is_tracing = prev_tracing
-        self._record_traced_mutation("AssignVariableOp")
+        if _tracer.is_tracing and _tracer.active_graph is not None:
+            snap = self._emit_traced_state_op("Assign", value, _tracer.active_graph)
+            return self if read_value else snap
+        target_val: Tensor | TensorOperand = (
+            self._constraint(_wrap_tensor(value)) if self._constraint is not None else value
+        )
+        self._rebind_tensor(_to_tensor(target_val, dtype=self.dtype))
         return self if read_value else Tensor(self._tensor)
 
     def assign_add(
@@ -1542,18 +1858,16 @@ class Variable(Tensor):
             Variable | Tensor: Updated variable (`self`) or `Tensor` snapshot.
         """
         del use_locking, name
-        prev_tracing = _tracer.is_tracing
-        _tracer.is_tracing = False
-        try:
-            added = _msc_ops.add(_to_tensor(self), _to_tensor(delta))
-            self._tensor = (
-                _to_tensor(self._constraint(_wrap_tensor(added)), dtype=self.dtype)
-                if self._constraint is not None
-                else added
-            )
-        finally:
-            _tracer.is_tracing = prev_tracing
-        self._record_traced_mutation("AssignAddVariableOp")
+        if _tracer.is_tracing and _tracer.active_graph is not None:
+            snap = self._emit_traced_state_op("AssignAdd", delta, _tracer.active_graph)
+            return self if read_value else snap
+        added = ensure_tensor(_msc_ops.add(_to_tensor(self), _to_tensor(delta, dtype=self.dtype)))
+        final_t = (
+            _to_tensor(self._constraint(_wrap_tensor(added)), dtype=self.dtype)
+            if self._constraint is not None
+            else added
+        )
+        self._rebind_tensor(final_t)
         return self if read_value else Tensor(self._tensor)
 
     def assign_sub(
@@ -1575,18 +1889,18 @@ class Variable(Tensor):
             Variable | Tensor: Updated variable (`self`) or `Tensor` snapshot.
         """
         del use_locking, name
-        prev_tracing = _tracer.is_tracing
-        _tracer.is_tracing = False
-        try:
-            subbed = _msc_ops.subtract(_to_tensor(self), _to_tensor(delta))
-            self._tensor = (
-                _to_tensor(self._constraint(_wrap_tensor(subbed)), dtype=self.dtype)
-                if self._constraint is not None
-                else subbed
-            )
-        finally:
-            _tracer.is_tracing = prev_tracing
-        self._record_traced_mutation("AssignSubVariableOp")
+        if _tracer.is_tracing and _tracer.active_graph is not None:
+            snap = self._emit_traced_state_op("AssignSub", delta, _tracer.active_graph)
+            return self if read_value else snap
+        subbed = ensure_tensor(
+            _msc_ops.subtract(_to_tensor(self), _to_tensor(delta, dtype=self.dtype))
+        )
+        final_t = (
+            _to_tensor(self._constraint(_wrap_tensor(subbed)), dtype=self.dtype)
+            if self._constraint is not None
+            else subbed
+        )
+        self._rebind_tensor(final_t)
         return self if read_value else Tensor(self._tensor)
 
     def _scatter_op(
@@ -1595,7 +1909,7 @@ class Variable(Tensor):
         updates: Tensor | TensorOperand,
         mode: str,
     ) -> Variable:
-        """Apply in-place scatter operation (`mode`) to this variable.
+        """Apply in-place scatter operation (`mode`) to this variable via compiler scatter ops.
 
         Args:
             indices: Indices tensor or sequence.
@@ -1605,21 +1919,34 @@ class Variable(Tensor):
         Returns:
             Variable: Updated variable (`self`).
         """
-        prev_tracing = _tracer.is_tracing
-        _tracer.is_tracing = False
-        try:
-            raw_base = self.numpy()
-            py_base = raw_base.tolist() if isinstance(raw_base, ArrayLikeProtocol) else [raw_base]
-            base_list: list[NestedTensorData] = py_base if isinstance(py_base, list) else [py_base]
-            idx_t = Tensor(indices).numpy()
-            py_idx = idx_t.tolist() if isinstance(idx_t, ArrayLikeProtocol) else idx_t
-            upd_t = Tensor(updates).numpy()
-            py_upd = upd_t.tolist() if isinstance(upd_t, ArrayLikeProtocol) else upd_t
-            updated = _apply_scatter_1d(base_list, py_idx, py_upd, mode=mode)
-            self._tensor = _to_tensor(updated, dtype=self.dtype)
-        finally:
-            _tracer.is_tracing = prev_tracing
-        self._record_traced_mutation(f"ResourceScatterNd{mode.capitalize()}")
+        base_t = _to_tensor(self)
+        raw_idx = _to_tensor(indices, dtype=_dtypes.int32)
+        raw_upd = _to_tensor(updates, dtype=self.dtype)
+        idx_shape = _int_shape(raw_idx)
+        upd_shape = _int_shape(raw_upd)
+        base_shape = _int_shape(base_t)
+        if len(idx_shape) == 0:
+            idx_t = _to_tensor(_ops.reshape(raw_idx, (1, 1)))
+            upd_t = _to_tensor(_ops.reshape(raw_upd, (1, *upd_shape)))
+        elif len(idx_shape) == 1 and len(upd_shape) == 1 + max(0, len(base_shape) - 1):
+            idx_t = _to_tensor(_ops.reshape(raw_idx, (idx_shape[0], 1)))
+            upd_t = raw_upd
+        else:
+            idx_t = raw_idx
+            upd_t = raw_upd
+
+        if mode == "add":
+            scattered_t = ensure_tensor(_msc_scatter.tensor_scatter_add(base_t, idx_t, upd_t))
+        elif mode == "sub":
+            neg_upd = ensure_tensor(_msc_ops.negative(upd_t))
+            scattered_t = ensure_tensor(_msc_scatter.tensor_scatter_add(base_t, idx_t, neg_upd))
+        else:
+            scattered_t = ensure_tensor(_msc_scatter.tensor_scatter_update(base_t, idx_t, upd_t))
+
+        if _tracer.is_tracing and _tracer.active_graph is not None:
+            self._emit_traced_state_op("Assign", scattered_t, _tracer.active_graph)
+        else:
+            self._rebind_tensor(scattered_t)
         return self
 
     def scatter_nd_update(
@@ -1946,7 +2273,9 @@ def wrap_keras_output(
 __all__ = [
     "Tensor",
     "Variable",
+    "_ACTIVE_FUNCTION_CAPTURES",
     "_ACTIVE_MODULE_STACK",
+    "_GRAPH_INPUT_FEEDS",
     "_ModuleTrackerProtocol",
     "_TensorRef",
     "_TracingContext",
@@ -1956,6 +2285,8 @@ __all__ = [
     "_to_tensor",
     "_wrap",
     "_wrap_tensor",
+    "enter_pure_functional_trace",
+    "exit_pure_functional_trace",
     "keras_to_tf_tensor",
     "tf_to_keras_tensor",
     "to_dtype",

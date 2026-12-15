@@ -3578,8 +3578,9 @@ class linalg:
             Tensor: Contracted tensor.
         """
         del name
-        res = _ops.tensordot(_to_tensor(a), _to_tensor(b), axes=axes)
-        return _wrap_tensor(res)
+        from zero_tensorflow import math_ops as _math_ops
+
+        return _math_ops.tensordot(a, b, axes=axes)
 
     @staticmethod
     def trace(

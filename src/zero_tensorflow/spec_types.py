@@ -6,7 +6,8 @@ import builtins
 import contextlib
 import enum
 import threading
-from collections.abc import Callable, Iterator, Sequence
+import weakref
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import Optional, TypeVar
 
@@ -24,6 +25,7 @@ from zero_tensorflow.dtypes import DType
 from zero_tensorflow.ragged import RaggedTensor
 from zero_tensorflow.sparse import SparseTensor
 
+from ml_switcheroo_compiler.core.tensor import Tensor as _CompilerTensor
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from ml_switcheroo_compiler.transforms.autodiff_rules.common import (
     UnconnectedGradients as _MscUnconnectedGradients,
@@ -31,6 +33,10 @@ from ml_switcheroo_compiler.transforms.autodiff_rules.common import (
 from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import _VJP_REGISTRY
 from ml_switcheroo_ir import LogicalGraph, LogicalNode
 from zero_keras import ops as _k_ops
+from zero_keras.contracts import _extract_var_tensor
+from zero_keras.layers import Layer as _KerasLayer
+from zero_keras.tensors import KerasTensor
+from zero_keras.tensors import Variable as _KerasVariable
 
 __all__ = [
     "AggregationMethod",
@@ -318,8 +324,7 @@ class TensorShape(builtins.tuple[Optional[int], ...]):
             return None
         prod = 1
         for d in self:
-            assert isinstance(d, int)
-            prod *= d
+            prod *= int(d) if isinstance(d, int) else 0
         return prod
 
 
@@ -1512,14 +1517,14 @@ def _module_default_name(obj: Module) -> str:
 
 
 class _ModuleMeta(type):
-    """Metaclass wrapping ``Module`` subclass ``__call__`` within ``_ACTIVE_MODULE_STACK``."""
+    """Metaclass wrapping ``Module`` subclass instantiation within ``_ACTIVE_MODULE_STACK``."""
 
     def __call__(
         cls,
         *args: TensorOperand,
         **kwargs: TensorOperand,
     ) -> Module:
-        """Instantiate a ``Module`` subclass and track parent/child relationships.
+        """Instantiate a ``Module`` subclass and track parent/child and container arguments.
 
         Args:
             *args: Positional arguments forwarded to ``__new__`` and ``__init__``.
@@ -1533,19 +1538,29 @@ class _ModuleMeta(type):
         _MODULE_CALL_DEPTH += 1
         try:
             res = super().__call__(*args, **kwargs)
+            if isinstance(res, Module):
+                visited: set[int] = set()
+                for arg_item in args:
+                    res._scan_tracked_entry(arg_item, visited)
+                for kw_item in kwargs.values():
+                    res._scan_tracked_entry(kw_item, visited)
         finally:
             _MODULE_CALL_DEPTH -= 1
             while len(_ACTIVE_MODULE_STACK) > prev_len:
                 _ACTIVE_MODULE_STACK.pop()
-        assert isinstance(res, Module)
-        return res
+        return res if isinstance(res, Module) else Module()
+
+
+_KERAS_WEIGHT_VAR_CACHE: weakref.WeakValueDictionary[int, Variable] = weakref.WeakValueDictionary()
 
 
 class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
-    """Base neural network module class for tracking variables and submodules."""
+    """Base neural network module class for tracking variables, submodules, and hybrid Keras layers."""
 
     _direct_variables: list[Variable]
     _direct_submodules: list[Module]
+    _direct_keras_layers: list[_KerasLayer]
+    _keras_var_cache: dict[int, Variable]
 
     def __new__(
         cls,
@@ -1565,6 +1580,8 @@ class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
         instance = super().__new__(cls)
         instance._direct_variables = []
         instance._direct_submodules = []
+        instance._direct_keras_layers = []
+        instance._keras_var_cache = {}
         if len(_ACTIVE_MODULE_STACK) < _MODULE_CALL_DEPTH:
             if _ACTIVE_MODULE_STACK and isinstance(_ACTIVE_MODULE_STACK[-1], Module):
                 _ACTIVE_MODULE_STACK[-1]._direct_submodules.append(instance)
@@ -1595,16 +1612,183 @@ class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
         """
         self._direct_variables.append(var)
 
-    @property
-    def variables(self) -> builtins.tuple[Variable, ...]:
-        """Return sequence of all `Variable` attributes owned by this module.
+    def _scan_tracked_entry(
+        self,
+        entry: TensorOperand | Module | _KerasLayer,
+        visited_containers: set[int],
+    ) -> None:
+        """Recursively register `Module`, `Variable`, and hybrid `KerasLayer` objects inside `entry`.
+
+        Args:
+            entry: Candidate attribute or constructor argument value.
+            visited_containers: Set of container object IDs already traversed.
+        """
+        if entry is self:
+            return
+        if isinstance(entry, Module):
+            if all(existing is not entry for existing in self._direct_submodules):
+                self._direct_submodules.append(entry)
+            return
+        if isinstance(entry, Variable):
+            if all(existing is not entry for existing in self._direct_variables):
+                self._direct_variables.append(entry)
+            return
+        if isinstance(entry, _KerasLayer):
+            if all(existing is not entry for existing in self._direct_keras_layers):
+                self._direct_keras_layers.append(entry)
+            return
+        if isinstance(entry, (builtins.list, builtins.tuple)):
+            cid = id(entry)
+            if cid in visited_containers:
+                return
+            visited_containers.add(cid)
+            for item in entry:
+                self._scan_tracked_entry(item, visited_containers)
+            return
+        if isinstance(entry, Mapping):
+            cid_m = id(entry)
+            if cid_m in visited_containers:
+                return
+            visited_containers.add(cid_m)
+            for val in entry.values():
+                self._scan_tracked_entry(val, visited_containers)
+
+    def _sync_state(self) -> None:
+        """Synchronize tracked submodules, variables, and hybrid Keras layers assigned on `self`."""
+        red = super().__reduce_ex__(4)
+        raw_state = red[2] if isinstance(red, builtins.tuple) and len(red) > 2 else None
+        state_map: Mapping[str, TensorOperand] = raw_state if isinstance(raw_state, Mapping) else {}
+        visited: set[int] = set()
+        for key, val in state_map.items():
+            if not key.startswith("_") and key != "name":
+                self._scan_tracked_entry(val, visited)
+
+    def _collect_keras_layer_variables(self, layer: _KerasLayer) -> list[Variable]:
+        """Wrap and cache weights of a hybrid `zero_keras.layers.Layer` as `Variable`s.
+
+        Args:
+            layer: Hybrid `zero_keras.layers.Layer` owned by this `Module`.
 
         Returns:
-            tuple[Variable, ...]: Owned variables.
+            list[Variable]: Zero-copy `Variable` wrappers sharing the layer's backing tensors.
         """
-        found: list[Variable] = list(self._direct_variables)
+        out: list[Variable] = []
+        pairs: list[
+            builtins.tuple[_CompilerTensor | KerasTensor | _KerasVariable, builtins.bool]
+        ] = [(w, True) for w in layer.trainable_variables] + [
+            (b, False) for b in layer.non_trainable_weights
+        ]
+        for weight_obj, is_train in pairs:
+            ct: _CompilerTensor = (
+                weight_obj
+                if isinstance(weight_obj, _CompilerTensor)
+                else _extract_var_tensor(weight_obj)
+            )
+            wid = id(weight_obj)
+            cached = (
+                self._keras_var_cache[wid]
+                if wid in self._keras_var_cache
+                else _KERAS_WEIGHT_VAR_CACHE.get(wid)
+            )
+            if cached is None:
+                saved_stack = builtins.list(_ACTIVE_MODULE_STACK)
+                _ACTIVE_MODULE_STACK.clear()
+                try:
+                    wrapper = Variable(
+                        0.0,
+                        trainable=is_train,
+                        name=f"{layer.name}/weight_{len(self._keras_var_cache)}",
+                    )
+                finally:
+                    _ACTIVE_MODULE_STACK.extend(saved_stack)
+                wrapper._rebind_tensor(ct)
+                self._keras_var_cache[wid] = wrapper
+                _KERAS_WEIGHT_VAR_CACHE[wid] = wrapper
+            else:
+                wrapper = cached
+                wrapper._rebind_tensor(ct)
+                self._keras_var_cache[wid] = wrapper
+            out.append(wrapper)
+        return out
+
+    def _collect_variables_dedup(
+        self,
+        visited_mods: set[int],
+        seen_vars: set[int],
+        acc: list[Variable],
+    ) -> None:
+        """Collect all owned and descendant `Variable`s in pre-order deduplicated by `id(var)`.
+
+        Args:
+            visited_mods: Set of visited `Module` object IDs.
+            seen_vars: Set of collected `Variable` object IDs.
+            acc: Output accumulator of unique `Variable`s.
+        """
+        mid = id(self)
+        if mid in visited_mods:
+            return
+        visited_mods.add(mid)
+        self._sync_state()
+        for v in self._direct_variables:
+            vid = id(v)
+            if vid not in seen_vars:
+                seen_vars.add(vid)
+                acc.append(v)
+        for kl in self._direct_keras_layers:
+            for kv in self._collect_keras_layer_variables(kl):
+                kvid = id(kv)
+                if kvid not in seen_vars:
+                    seen_vars.add(kvid)
+                    acc.append(kv)
         for sub in self._direct_submodules:
-            found.extend(sub.variables)
+            sub._collect_variables_dedup(visited_mods, seen_vars, acc)
+
+    def _collect_submodules_dedup(
+        self,
+        visited_mods: set[int],
+        acc: list[Module],
+    ) -> None:
+        """Collect all child and descendant `Module`s in pre-order deduplicated by `id(sub)`.
+
+        Args:
+            visited_mods: Set of visited `Module` object IDs.
+            acc: Output accumulator of unique child `Module`s.
+        """
+        self._sync_state()
+        for sub in self._direct_submodules:
+            sid = id(sub)
+            if sid not in visited_mods:
+                visited_mods.add(sid)
+                acc.append(sub)
+                sub._collect_submodules_dedup(visited_mods, acc)
+
+    def _iter_all_keras_layers(self) -> list[_KerasLayer]:
+        """Return all hybrid `zero_keras.layers.Layer` children across this `Module` hierarchy.
+
+        Returns:
+            list[_KerasLayer]: Deduplicated hybrid Keras layers in pre-order.
+        """
+        self._sync_state()
+        seen_kl: set[int] = set()
+        layers: list[_KerasLayer] = []
+        all_mods: list[Module] = [self, *self.submodules]
+        for mod in all_mods:
+            for kl in mod._direct_keras_layers:
+                kl_id = id(kl)
+                if kl_id not in seen_kl:
+                    seen_kl.add(kl_id)
+                    layers.append(kl)
+        return layers
+
+    @property
+    def variables(self) -> builtins.tuple[Variable, ...]:
+        """Return sequence of all unique `Variable` attributes owned by this module hierarchy.
+
+        Returns:
+            tuple[Variable, ...]: Owned variables deduplicated by object identity.
+        """
+        found: list[Variable] = []
+        self._collect_variables_dedup(set(), set(), found)
         return builtins.tuple(found)
 
     @property
@@ -1627,9 +1811,11 @@ class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
 
     @property
     def submodules(self) -> builtins.tuple[Module, ...]:
-        """Return sequence of child `Module` instances owned by this module.
+        """Return sequence of child and descendant `Module` instances owned by this module.
 
         Returns:
-            tuple[Module, ...]: Child modules.
+            tuple[Module, ...]: Child modules deduplicated by object identity.
         """
-        return builtins.tuple(self._direct_submodules)
+        found: list[Module] = []
+        self._collect_submodules_dedup({id(self)}, found)
+        return builtins.tuple(found)

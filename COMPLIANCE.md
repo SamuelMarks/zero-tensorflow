@@ -1,6 +1,6 @@
 # API Compliance Declaration
 
-`zero-tensorflow` is a zero-heavy-dependency pure-Python frontend routing wrapper over the `ml-switcheroo-compiler` (`v0.0.4`) backend engine, `ml-switcheroo-ir` (`v0.0.9`) algebraic intermediate representation, and `zero-keras` (`v3.15.1`) neural network library.
+`zero-tensorflow` is a zero-heavy-dependency pure-Python frontend routing wrapper over the `ml-switcheroo-compiler` (`v0.0.5`) backend engine, `ml-switcheroo-ir` (`v0.0.10`) algebraic intermediate representation, and `zero-keras` (`v3.15.1`) neural network library.
 All mathematical, neural network, data pipeline, and gradient computations evaluate through the pure-Python `ml-switcheroo-compiler` and `zero-keras` ops/autograd engine, while API parity is verified against `ml-ecosystem-snapshots` (`v0.0.9`).
 
 We have achieved **100% Feature & Signature Parity** across the target TensorFlow `v2.21.0` and Keras API surface:
@@ -11,4 +11,4 @@ We have achieved **100% Feature & Signature Parity** across the target TensorFlo
 - **Haskell-Inspired Strong Typing & Algebraic Contracts**:
   - Enforced via `mypy --config-file pyproject.toml src scripts tests` (`strict = true`, `warn_return_any = true`, `check_untyped_defs = true`, `disallow_any_explicit = true`, `0` disabled error codes) and `scripts/lint_typing.py` across all `122` source, script, and test files with zero `Any`, zero `object`, zero `typing.cast`, zero `getattr`/`setattr`/`delattr`/`hasattr`/`operator.attrgetter`, zero non-`super()` dunder tricks, and zero `# type: ignore`.
   - Total boundary parsers returning `ml_switcheroo_ir.algebra.Result[ZeroTensorFlowDomainError, T]`, closed algebraic domain error sum type `ZeroTensorFlowDomainError` bridged to unified `ZeroTensorFlowError`, explicit `Monoid`/`Codec`/`Eq`/`Pretty` typeclass witnesses, and lawful `TENSORFLOW_FRONTEND_CONTRACT` (`FrontendDialectContract`) + `TF_KERAS_TENSOR_ISO` (`CheckedIso[Tensor, KerasTensor]`) verified against `verify_frontend_dialect_laws` and `verify_checked_iso_laws`.
-- **Minimal Runtime Dependencies ("Only Depend If You Use Them")**: Runtime depends solely on `ml-switcheroo-compiler` (`v0.0.4`), `ml-switcheroo-ir` (`v0.0.9`), and `zero-keras` (`v3.15.1`) (`ml-ecosystem-snapshots` `v0.0.9` is test-only; `ml-switcheroo` is excluded).
+- **Minimal Runtime Dependencies ("Only Depend If You Use Them")**: Runtime depends solely on `ml-switcheroo-compiler` (`v0.0.5`), `ml-switcheroo-ir` (`v0.0.10`), and `zero-keras` (`v3.15.1`) (`ml-ecosystem-snapshots` `v0.0.9` is test-only; `ml-switcheroo` is excluded).

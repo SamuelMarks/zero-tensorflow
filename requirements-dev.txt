@@ -1,6 +1,9 @@
 -r requirements.txt
 -r requirements-test.txt
 build
+editables
+hatch-requirements-txt
+hatchling
 interrogate>=1.7.0
 mypy>=1.10.0
 ruff>=0.4.4

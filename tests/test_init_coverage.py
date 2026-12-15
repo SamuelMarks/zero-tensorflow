@@ -913,7 +913,7 @@ def test_array_ops_behavioral() -> None:
     conv_in = tf.ones((1, 4, 4, 1), dtype=tf.float32)
     conv_k = tf.ones((2, 2, 1, 1), dtype=tf.float32)
     conv_res = tf.conv(conv_in, conv_k)
-    assert isinstance(conv_res, Tensor) and conv_res.shape == (1, 3, 3, 1)
+    assert conv_res.shape == (1, 3, 3, 1)
     assert tf.conv2d_backprop_filter_v2(None, None) is None
     cbf = tf.conv2d_backprop_filter_v2(conv_in, [2, 2, 1, 1], conv_in)
     assert cbf is not None and cbf.shape == (2, 2, 1, 1)

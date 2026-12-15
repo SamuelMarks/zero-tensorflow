@@ -9,11 +9,19 @@ as well as `TF_KERAS_TENSOR_ISO` composing directly with `zero_keras.contracts.K
 from __future__ import annotations
 
 import copy
+import uuid
 from collections.abc import Mapping, Sequence
-from typing import Protocol, runtime_checkable
+from typing import Protocol, TypeAlias, runtime_checkable
 
-from zero_tensorflow._typing import TensorOperand
-from zero_tensorflow.core_tensor import Tensor, _to_tensor, _wrap_tensor
+from zero_tensorflow._typing import TensorOperand, as_operand
+from zero_tensorflow.autodiff import _canonicalize_traced_tf_graph
+from zero_tensorflow.core_tensor import (
+    Tensor,
+    _to_tensor,
+    _wrap_tensor,
+    enter_pure_functional_trace,
+    exit_pure_functional_trace,
+)
 from zero_tensorflow.dtypes import DType
 from zero_tensorflow.random import Generator
 from zero_tensorflow.spec_types import DeviceSpec, Module
@@ -39,6 +47,7 @@ from ml_switcheroo_compiler.contracts import (
     verify_checked_iso_laws,
     verify_frontend_dialect_laws,
 )
+from ml_switcheroo_compiler.core.config import EagerMode
 from ml_switcheroo_compiler.core.device import Device, DeviceType
 from ml_switcheroo_compiler.core.dtype import DType as MscDType
 from ml_switcheroo_compiler.core.errors import (
@@ -47,6 +56,10 @@ from ml_switcheroo_compiler.core.errors import (
     InvariantViolationFault,
 )
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
+from ml_switcheroo_compiler.core.tensor import TensorConfig
+from ml_switcheroo_compiler.tracing import ProxyTensor
+from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
+from ml_switcheroo_ir import LogicalGraph, LogicalNode
 from ml_switcheroo_ir.typeclasses import (
     Eq,
     Err,
@@ -56,9 +69,19 @@ from ml_switcheroo_ir.typeclasses import (
     Validation,
 )
 from zero_keras import ops as _zk_ops
-from zero_keras.contracts import KERAS_TENSOR_ISO
+from zero_keras.contracts import (
+    KERAS_TENSOR_ISO,
+    _collect_layer_hierarchy,
+    _extract_var_tensor,
+    _invoke_isolated_layer,
+    _rebind_layer_weight_slots,
+    _rebind_tracked_container,
+)
+from zero_keras.layers import Layer as KerasLayer
 from zero_keras.ops.core import as_eager_tensor
 from zero_keras.tensors import KerasTensor
+
+FrontendModule: TypeAlias = "Module | KerasLayer"
 
 
 @runtime_checkable
@@ -152,7 +175,7 @@ TF_KERAS_TENSOR_ISO: CheckedIso[Tensor, KerasTensor] = CheckedIso(
 
 
 def _extract_generator_pair(gen: Generator) -> tuple[int, int]:
-    """Purely extract `(seed, counter)` integer state from a `tf.random.Generator`.
+    """Purely extract `(seed, counter)` integer state from a `tf.random.Generator` without `.tolist()`.
 
     Args:
         gen: Source `Generator` instance (never mutated).
@@ -160,11 +183,16 @@ def _extract_generator_pair(gen: Generator) -> tuple[int, int]:
     Returns:
         tuple[int, int]: Normalized `(seed, counter)` state tuple.
     """
-    raw = gen.state.tolist()
-    if isinstance(raw, list) and len(raw) >= 2:
-        s0 = int(raw[0]) if isinstance(raw[0], (int, float)) and not isinstance(raw[0], bool) else 0
-        s1 = int(raw[1]) if isinstance(raw[1], (int, float)) and not isinstance(raw[1], bool) else 0
+    flat = as_eager_tensor(_zk_ops.ravel(_to_tensor(gen.state)))
+    dim0 = flat.shape[0] if len(flat.shape) > 0 else 0
+    count = int(dim0) if isinstance(dim0, int) else 0
+    if count >= 2:
+        s0 = int(float(_zk_ops.get_item(flat, 0).item()))
+        s1 = int(float(_zk_ops.get_item(flat, 1).item()))
         return (s0, s1)
+    if count == 1:
+        s0_only = int(float(_zk_ops.get_item(flat, 0).item()))
+        return (s0_only, 0)
     seed_fallback = int(gen._seed) if isinstance(gen._seed, int) else 0
     return (seed_fallback, 0)
 
@@ -268,18 +296,20 @@ TF_RNG_DISCIPLINE: RNGDisciplineWitness[Generator] = RNGDisciplineWitness(
 
 
 def _output_to_tensor_tree(
-    raw: Tensor | Sequence[Tensor] | Mapping[str, Tensor] | TensorOperand,
+    raw: Tensor | KerasTensor | Sequence[Tensor] | Mapping[str, Tensor] | TensorOperand,
 ) -> Result[CompilerDomainError, TensorTree]:
-    """Convert a `tf.Module` forward output into a validated `TensorTree`.
+    """Convert a `tf.Module` or `tf.keras.Model` forward output into a validated `TensorTree`.
 
     Args:
-        raw: Module forward output (`Tensor`, sequence, or mapping).
+        raw: Module forward output (`Tensor`, `KerasTensor`, `CompilerTensor`, sequence, or mapping).
 
     Returns:
         Result[CompilerDomainError, TensorTree]: `Ok(TensorTree)` or `Err(FrontendLiftFault)`.
     """
     if isinstance(raw, Tensor):
         return _tf_tensor_to_compiler(raw)
+    if isinstance(raw, KerasTensor):
+        return KERAS_TENSOR_ISO.to_target(raw)
     if isinstance(raw, CompilerTensor):
         return Ok(raw)
     if isinstance(raw, Mapping):
@@ -309,18 +339,314 @@ def _output_to_tensor_tree(
     return Ok(_to_tensor(raw))
 
 
-def functionalize_tf_module(
-    module: Module,
-) -> Result[CompilerDomainError, FunctionalizedModule[Module]]:
-    """Decompose a stateful OOP `tf.Module` into a pure `FunctionalizedModule`.
+def _ensure_traced_tree_nodes(tree: TensorTree, graph: LogicalGraph) -> TensorTree:
+    """Ensure every traced `ProxyTensor` output leaf in `tree` corresponds to a node in `graph.nodes`.
 
     Args:
-        module: Callable `zero_tensorflow.Module` instance.
+        tree: Output `TensorTree` produced during AoT `TracerSession` execution.
+        graph: Active `LogicalGraph`.
 
     Returns:
-        Result[CompilerDomainError, FunctionalizedModule[Module]]: Pure functionalized module bundle,
-            or `Err(InvariantViolationFault)` if `module` is not callable.
+        TensorTree: `TensorTree` whose leaves all reference nodes in `graph.nodes`.
     """
+    if isinstance(tree, CompilerTensor):
+        if isinstance(tree.data, ProxyTensor) and str(tree.data.id) not in graph.nodes:
+            src_id = str(tree.data.id)
+            id_nid = f"out_identity_{uuid.uuid4().hex[:8]}"
+            shape_tup = tuple(int(d) if isinstance(d, int) else 1 for d in tree.shape)
+            graph.nodes[id_nid] = LogicalNode(
+                id=id_nid,
+                op_type="Identity",
+                domain="ai.onnx",
+                inputs=[src_id],
+                outputs=[id_nid],
+                shape_metadata=shape_tup,
+            )
+            return CompilerTensor(
+                data=ProxyTensor(id=id_nid, shape=shape_tup, dtype=tree.dtype.value),
+                config=TensorConfig(shape=tree.shape, dtype=tree.dtype, device=tree.device),
+            )
+        return tree
+    if isinstance(tree, Mapping):
+        return {k: _ensure_traced_tree_nodes(v, graph) for k, v in tree.items()}
+    return tuple(_ensure_traced_tree_nodes(item, graph) for item in tree)
+
+
+def _collect_nested_tf_leaves(
+    node: TensorTree,
+    path: str,
+    acc: list[CompilerTensor],
+) -> Result[CompilerDomainError, None]:
+    """Collect `CompilerTensor` leaves recursively from a nested `TensorTree`.
+
+    Args:
+        node: Current `TensorTree` node.
+        path: Diagnostic path string for error reporting.
+        acc: Mutable accumulator of `CompilerTensor` leaves.
+
+    Returns:
+        Result[CompilerDomainError, None]: `Ok(None)` when all leaves are `CompilerTensor`, else `Err`.
+    """
+    if isinstance(node, CompilerTensor):
+        acc.append(node)
+        return Ok(None)
+    if isinstance(node, Mapping):
+        if len(node) == 0:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="tensorflow.functionalize",
+                    invariant="leaf_is_tensor",
+                    context=f"Empty mapping instead of CompilerTensor leaf at {path}.",
+                )
+            )
+        for k in sorted(node.keys()):
+            sub_res = _collect_nested_tf_leaves(node[k], f"{path}[{k!r}]", acc)
+            if isinstance(sub_res, Err):
+                return sub_res
+        return Ok(None)
+    if len(node) == 0:
+        return Err(
+            InvariantViolationFault(
+                subsystem="tensorflow.functionalize",
+                invariant="leaf_is_tensor",
+                context=f"Empty sequence instead of CompilerTensor leaf at {path}.",
+            )
+        )
+    for idx, item in enumerate(node):
+        sub_res = _collect_nested_tf_leaves(item, f"{path}[{idx}]", acc)
+        if isinstance(sub_res, Err):
+            return sub_res
+    return Ok(None)
+
+
+def _extract_tf_state_leaves(
+    tree: TensorTree,
+    prefix: str,
+    expected_count: int,
+    arity_invariant: str,
+    tree_label: str,
+) -> Result[CompilerDomainError, tuple[CompilerTensor, ...]]:
+    """Extract ordered `CompilerTensor` leaves from canonical flat or arbitrary nested `Mapping` trees.
+
+    Args:
+        tree: Candidate parameter or buffer `TensorTree`.
+        prefix: Canonical flat key prefix (`"param"` or `"buffer"`).
+        expected_count: Expected number of leaf tensors.
+        arity_invariant: Invariant identifier on arity mismatch.
+        tree_label: Diagnostic label (`"params"` or `"buffers"`).
+
+    Returns:
+        Result[CompilerDomainError, tuple[CompilerTensor, ...]]: Ordered leaf tuple or `Err`.
+    """
+    if not isinstance(tree, Mapping):
+        return Err(
+            InvariantViolationFault(
+                subsystem="tensorflow.functionalize",
+                invariant="mapping_state_trees",
+                context="Expected Mapping TensorTrees for trainable_params and non_trainable_buffers.",
+            )
+        )
+    if expected_count == 0 and len(tree) == 0:
+        return Ok(())
+
+    has_nested = any(
+        isinstance(v, Mapping) or (isinstance(v, Sequence) and not isinstance(v, (str, bytes)))
+        for v in tree.values()
+    )
+    if not has_nested:
+        if len(tree) != expected_count:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="tensorflow.functionalize",
+                    invariant=arity_invariant,
+                    context=f"Expected {expected_count} {tree_label}, got {len(tree)}.",
+                )
+            )
+        flat_leaves: list[CompilerTensor] = []
+        for idx in range(expected_count):
+            key = f"{prefix}_{idx:04d}"
+            val = tree.get(key, tree.get(f"{prefix}_{idx}"))
+            if not isinstance(val, CompilerTensor):
+                return Err(
+                    InvariantViolationFault(
+                        subsystem="tensorflow.functionalize",
+                        invariant="leaf_is_tensor",
+                        context=f"Missing CompilerTensor at {tree_label}[{key!r}].",
+                    )
+                )
+            flat_leaves.append(val)
+        return Ok(tuple(flat_leaves))
+
+    nested_leaves: list[CompilerTensor] = []
+    for k in sorted(tree.keys()):
+        sub_res = _collect_nested_tf_leaves(tree[k], f"{tree_label}[{k!r}]", nested_leaves)
+        if isinstance(sub_res, Err):
+            return sub_res
+    if len(nested_leaves) != expected_count:
+        return Err(
+            InvariantViolationFault(
+                subsystem="tensorflow.functionalize",
+                invariant=arity_invariant,
+                context=f"Expected {expected_count} {tree_label}, got {len(nested_leaves)}.",
+            )
+        )
+    return Ok(tuple(nested_leaves))
+
+
+def _rebind_hybrid_keras_sublayers(
+    root_mod: Module,
+    replacements: Mapping[int, CompilerTensor],
+) -> None:
+    """Rebind hybrid `zero_keras.layers.Layer` weight slots inside `root_mod` by tensor identity.
+
+    Args:
+        root_mod: Reconstructed `Module` clone.
+        replacements: Mapping from `id(old_compiler_tensor)` to replacement `CompilerTensor`.
+    """
+    if not replacements:
+        return
+    for k_layer in root_mod._iter_all_keras_layers():
+        for sub in _collect_layer_hierarchy(k_layer):
+            sub._weights = [replacements.get(id(w), w) for w in sub._weights]
+            sub._trainable_weights = [replacements.get(id(w), w) for w in sub._trainable_weights]
+            sub._non_trainable_weights = [
+                replacements.get(id(w), w) for w in sub._non_trainable_weights
+            ]
+            for attr_name, attr_val in list(sub._tracked_attrs.items()):
+                changed, new_val = _rebind_tracked_container(attr_val, replacements)
+                if changed:
+                    sub._rebind_tracked_attr(attr_name, new_val)
+
+
+def _functionalize_keras_model_for_tf(
+    layer: KerasLayer,
+) -> Result[CompilerDomainError, FunctionalizedModule[FrontendModule]]:
+    """Functionalize a `tf.keras.Model` or `zero_keras.layers.Layer` under `TENSORFLOW_FRONTEND_CONTRACT`.
+
+    Args:
+        layer: Built `zero_keras.layers.Layer` or `tf.keras.Model` instance.
+
+    Returns:
+        Result[CompilerDomainError, FunctionalizedModule[FrontendModule]]: Pure functionalized bundle or `Err`.
+    """
+    if not layer.built:
+        return Err(
+            InvariantViolationFault(
+                subsystem="tensorflow.functionalize",
+                invariant="layer_must_be_built",
+                context=f"Keras Layer/Model '{layer.name}' must be built before functionalization.",
+            )
+        )
+    with EagerMode():
+        layer._materialize_symbolic_weights()
+        trainable_tree: dict[str, TensorTree] = {
+            f"param_{idx:04d}": _extract_var_tensor(v)
+            for idx, v in enumerate(layer.trainable_variables)
+        }
+        buffer_tree: dict[str, TensorTree] = {
+            f"buffer_{idx:04d}": _extract_var_tensor(v)
+            for idx, v in enumerate(layer.non_trainable_weights)
+        }
+
+    def _reconstruct_keras(
+        params: TensorTree,
+        buffers: TensorTree,
+    ) -> Result[CompilerDomainError, FrontendModule]:
+        """Reconstruct a parameterized `KerasLayer` clone without invoking `assign` or `__setitem__`.
+
+        Args:
+            params: Trainable parameter `TensorTree`.
+            buffers: Non-trainable buffer `TensorTree`.
+
+        Returns:
+            Result[CompilerDomainError, FrontendModule]: Reconstructed `KerasLayer` clone or `Err`.
+        """
+        cloned = copy.deepcopy(layer)
+        p_res = _extract_tf_state_leaves(
+            params,
+            prefix="param",
+            expected_count=len(cloned.trainable_variables),
+            arity_invariant="trainable_param_arity",
+            tree_label="params",
+        )
+        if isinstance(p_res, Err):
+            return p_res
+        b_res = _extract_tf_state_leaves(
+            buffers,
+            prefix="buffer",
+            expected_count=len(cloned.non_trainable_weights),
+            arity_invariant="non_trainable_buffer_arity",
+            tree_label="buffers",
+        )
+        if isinstance(b_res, Err):
+            return b_res
+        _rebind_layer_weight_slots(cloned, p_res.value, b_res.value)
+        return Ok(cloned)
+
+    def _pure_forward_keras(
+        params: TensorTree,
+        buffers: TensorTree,
+        inputs: tuple[CompilerTensor, ...],
+    ) -> Result[CompilerDomainError, tuple[TensorTree, TensorTree]]:
+        """Execute a pure forward pass on a reconstructed `KerasLayer` / `Model` clone.
+
+        Args:
+            params: Trainable parameter `TensorTree`.
+            buffers: Non-trainable buffer `TensorTree`.
+            inputs: Positional `CompilerTensor` input tuple.
+
+        Returns:
+            Result[CompilerDomainError, tuple[TensorTree, TensorTree]]:
+                `Ok((outputs_tree, updated_buffers_tree))` or `Err`.
+        """
+        rebuilt_res = _reconstruct_keras(params, buffers)
+        if isinstance(rebuilt_res, Err):
+            return rebuilt_res
+        isolated_mod = rebuilt_res.value
+        isolated_layer = isolated_mod if isinstance(isolated_mod, KerasLayer) else layer
+        enter_pure_functional_trace()
+        try:
+            raw_out = _invoke_isolated_layer(isolated_layer, inputs)
+            out_tree_res = _output_to_tensor_tree(as_operand(raw_out))
+            if isinstance(out_tree_res, Err):
+                return out_tree_res
+            out_val = out_tree_res.value
+            if _tracer.is_tracing and _tracer.active_graph is not None:
+                _canonicalize_traced_tf_graph(_tracer.active_graph)
+                out_val = _ensure_traced_tree_nodes(out_val, _tracer.active_graph)
+            updated_buffers: dict[str, TensorTree] = {
+                f"buffer_{idx:04d}": _extract_var_tensor(v)
+                for idx, v in enumerate(isolated_layer.non_trainable_weights)
+            }
+            return Ok((out_val, updated_buffers))
+        finally:
+            exit_pure_functional_trace()
+
+    return Ok(
+        FunctionalizedModule(
+            trainable_params=trainable_tree,
+            non_trainable_buffers=buffer_tree,
+            pure_forward=_pure_forward_keras,
+            reconstruct=_reconstruct_keras,
+        )
+    )
+
+
+def functionalize_tf_module(
+    module: FrontendModule,
+) -> Result[CompilerDomainError, FunctionalizedModule[FrontendModule]]:
+    """Decompose a stateful OOP `tf.Module` or `tf.keras.Model` into a pure `FunctionalizedModule`.
+
+    Args:
+        module: Callable `zero_tensorflow.Module` or built `tf.keras.Model` / `Layer` instance.
+
+    Returns:
+        Result[CompilerDomainError, FunctionalizedModule[FrontendModule]]: Pure functionalized module bundle,
+            or `Err(InvariantViolationFault)` if `module` is not callable or unbuilt.
+    """
+    if isinstance(module, KerasLayer):
+        return _functionalize_keras_model_for_tf(module)
+
     if not isinstance(module, CallableModuleProtocol):
         return Err(
             InvariantViolationFault(
@@ -330,78 +656,66 @@ def functionalize_tf_module(
             )
         )
 
-    trainable_tree: dict[str, TensorTree] = {
-        f"param_{idx}": _to_tensor(v) for idx, v in enumerate(module.trainable_variables)
-    }
-    buffer_tree: dict[str, TensorTree] = {
-        f"buffer_{idx}": _to_tensor(v) for idx, v in enumerate(module.non_trainable_variables)
-    }
+    with EagerMode():
+        for k_sub in module._iter_all_keras_layers():
+            if k_sub.built:
+                k_sub._materialize_symbolic_weights()
+        trainable_tree: dict[str, TensorTree] = {
+            f"param_{idx:04d}": _to_tensor(v) for idx, v in enumerate(module.trainable_variables)
+        }
+        buffer_tree: dict[str, TensorTree] = {
+            f"buffer_{idx:04d}": _to_tensor(v)
+            for idx, v in enumerate(module.non_trainable_variables)
+        }
 
     def _reconstruct(
         params: TensorTree,
         buffers: TensorTree,
-    ) -> Result[CompilerDomainError, Module]:
-        """Reconstruct an isolated `Module` clone bound to `params` and `buffers`.
+    ) -> Result[CompilerDomainError, FrontendModule]:
+        """Reconstruct an isolated `Module` clone rebinding `Variable._tensor` slots directly without `assign`.
 
         Args:
-            params: Trainable parameter `TensorTree` mapping.
-            buffers: Non-trainable buffer `TensorTree` mapping.
+            params: Trainable parameter `TensorTree` mapping (flat or nested).
+            buffers: Non-trainable buffer `TensorTree` mapping (flat or nested).
 
         Returns:
-            Result[CompilerDomainError, Module]: Fresh `Module` clone or `Err`.
+            Result[CompilerDomainError, FrontendModule]: Fresh `Module` clone or `Err`.
         """
-        if not isinstance(params, Mapping) or not isinstance(buffers, Mapping):
-            return Err(
-                InvariantViolationFault(
-                    subsystem="tensorflow.functionalize",
-                    invariant="mapping_state_trees",
-                    context="Expected Mapping TensorTrees for trainable_params and non_trainable_buffers.",
-                )
-            )
         cloned = copy.deepcopy(module)
-        if len(cloned.trainable_variables) != len(params):
-            return Err(
-                InvariantViolationFault(
-                    subsystem="tensorflow.functionalize",
-                    invariant="trainable_param_arity",
-                    context=f"Expected {len(cloned.trainable_variables)} params, got {len(params)}.",
-                )
-            )
-        if len(cloned.non_trainable_variables) != len(buffers):
-            return Err(
-                InvariantViolationFault(
-                    subsystem="tensorflow.functionalize",
-                    invariant="non_trainable_buffer_arity",
-                    context=f"Expected {len(cloned.non_trainable_variables)} buffers, got {len(buffers)}.",
-                )
-            )
+        t_vars = cloned.trainable_variables
+        nt_vars = cloned.non_trainable_variables
 
-        for idx, var in enumerate(cloned.trainable_variables):
-            key = f"param_{idx}"
-            val = params.get(key)
-            if not isinstance(val, CompilerTensor):
-                return Err(
-                    InvariantViolationFault(
-                        subsystem="tensorflow.functionalize",
-                        invariant="leaf_is_tensor",
-                        context=f"Missing CompilerTensor at params[{key!r}].",
-                    )
-                )
-            var.assign(_wrap_tensor(val))
+        p_res = _extract_tf_state_leaves(
+            params,
+            prefix="param",
+            expected_count=len(t_vars),
+            arity_invariant="trainable_param_arity",
+            tree_label="params",
+        )
+        if isinstance(p_res, Err):
+            return p_res
+        b_res = _extract_tf_state_leaves(
+            buffers,
+            prefix="buffer",
+            expected_count=len(nt_vars),
+            arity_invariant="non_trainable_buffer_arity",
+            tree_label="buffers",
+        )
+        if isinstance(b_res, Err):
+            return b_res
 
-        for idx, var in enumerate(cloned.non_trainable_variables):
-            key = f"buffer_{idx}"
-            val = buffers.get(key)
-            if not isinstance(val, CompilerTensor):
-                return Err(
-                    InvariantViolationFault(
-                        subsystem="tensorflow.functionalize",
-                        invariant="leaf_is_tensor",
-                        context=f"Missing CompilerTensor at buffers[{key!r}].",
-                    )
-                )
-            var.assign(_wrap_tensor(val))
+        replacements: dict[int, CompilerTensor] = {}
+        for var, new_ct in zip(t_vars, p_res.value, strict=False):
+            if var._tensor is not None:
+                replacements[id(var._tensor)] = new_ct
+            var._rebind_tensor(new_ct)
 
+        for var, new_ct in zip(nt_vars, b_res.value, strict=False):
+            if var._tensor is not None:
+                replacements[id(var._tensor)] = new_ct
+            var._rebind_tensor(new_ct)
+
+        _rebind_hybrid_keras_sublayers(cloned, replacements)
         return Ok(cloned)
 
     def _pure_forward(
@@ -423,17 +737,27 @@ def functionalize_tf_module(
         rebuilt_res = _reconstruct(params, buffers)
         if isinstance(rebuilt_res, Err):
             return rebuilt_res
-        isolated = rebuilt_res.value
-        assert isinstance(isolated, CallableModuleProtocol)
+        isolated_raw = rebuilt_res.value
+        isolated_mod = isolated_raw if isinstance(isolated_raw, Module) else module
+        callable_iso = isolated_raw if isinstance(isolated_raw, CallableModuleProtocol) else module
         tf_inputs = tuple(_wrap_tensor(inp) for inp in inputs)
-        raw_out = isolated(*tf_inputs)
-        out_tree_res = _output_to_tensor_tree(raw_out)
-        if isinstance(out_tree_res, Err):
-            return out_tree_res
-        updated_buffers: dict[str, TensorTree] = {
-            f"buffer_{idx}": _to_tensor(v) for idx, v in enumerate(isolated.non_trainable_variables)
-        }
-        return Ok((out_tree_res.value, updated_buffers))
+        enter_pure_functional_trace()
+        try:
+            raw_out = callable_iso(*tf_inputs)
+            out_tree_res = _output_to_tensor_tree(raw_out)
+            if isinstance(out_tree_res, Err):
+                return out_tree_res
+            out_val = out_tree_res.value
+            if _tracer.is_tracing and _tracer.active_graph is not None:
+                _canonicalize_traced_tf_graph(_tracer.active_graph)
+                out_val = _ensure_traced_tree_nodes(out_val, _tracer.active_graph)
+            updated_buffers: dict[str, TensorTree] = {
+                f"buffer_{idx:04d}": _to_tensor(v)
+                for idx, v in enumerate(isolated_mod.non_trainable_variables)
+            }
+            return Ok((out_val, updated_buffers))
+        finally:
+            exit_pure_functional_trace()
 
     return Ok(
         FunctionalizedModule(
@@ -449,7 +773,7 @@ TENSORFLOW_FRONTEND_CONTRACT: FrontendDialectContract[
     Tensor,
     DType,
     DeviceSpec,
-    Module,
+    FrontendModule,
     Generator,
 ] = FrontendDialectContract(
     dialect_name="tensorflow",
@@ -504,13 +828,13 @@ def build_tensorflow_dialect_law_samples() -> DialectLawSamples[
     Tensor,
     DType,
     DeviceSpec,
-    Module,
+    FrontendModule,
     Generator,
 ]:
     """Construct canonical sample values across all 5 axes of `TENSORFLOW_FRONTEND_CONTRACT`.
 
     Returns:
-        DialectLawSamples[Tensor, DType, DeviceSpec, Module, Generator]: Sample bundle for law checks.
+        DialectLawSamples[Tensor, DType, DeviceSpec, FrontendModule, Generator]: Sample bundle for law checks.
     """
     c_t1 = as_eager_tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype="float32")
     c_t2 = as_eager_tensor([10, 20], dtype="int32")
@@ -580,6 +904,7 @@ def verify_tf_keras_tensor_iso() -> Validation[NonEmpty[CompilerDomainError], No
 
 __all__ = [
     "CallableModuleProtocol",
+    "FrontendModule",
     "GENERATOR_EQ",
     "TENSORFLOW_EQUALITY_WITNESSES",
     "TENSORFLOW_FRONTEND_CONTRACT",

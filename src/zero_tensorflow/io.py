@@ -759,8 +759,8 @@ def _parse_examples_impl(
         records.extend(_decode_single_example_record(item) for item in serialized)
     elif isinstance(serialized, Tensor) and len(serialized.shape) > 0:
         raw_items = serialized.tolist()
-        assert isinstance(raw_items, list)
-        records.extend(_decode_single_example_record(item) for item in raw_items)
+        items_list = raw_items if isinstance(raw_items, list) else [raw_items]
+        records.extend(_decode_single_example_record(item) for item in items_list)
     else:
         records.append(_decode_single_example_record(serialized))
 

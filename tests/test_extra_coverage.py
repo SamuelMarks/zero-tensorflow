@@ -70,7 +70,7 @@ def test_tensor_extended_methods_and_operators() -> None:
     debugging.assert_near(t_mat[0:1, 1], [2.0])
     debugging.assert_near(t_mat[..., 1], [2.0, 4.0])
     debugging.assert_near(t_mat[Tensor(1)], [3.0, 4.0])
-    debugging.assert_near(t_mat[Tensor([0, 1])], [1.0, 2.0])
+    debugging.assert_near(t_mat[Tensor([0, 1])], [[1.0, 2.0], [3.0, 4.0]])
     debugging.assert_near(t_mat[:, ::-1], [[2.0, 1.0], [4.0, 3.0]])
     assert t_mat[None, 0].shape == (1, 2)
     assert t_mat.tolist() == [[1.0, 2.0], [3.0, 4.0]]
