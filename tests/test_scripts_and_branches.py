@@ -524,8 +524,11 @@ def test_scripts_check_api_parity(tmp_path: Path) -> None:
     Args:
         tmp_path: Temporary directory fixture.
     """
-    assert check_api_parity.main("snapshots/tf_api.json") == 0
-    assert check_api_parity.main(argv=["--check", "--snapshot", "snapshots/tf_api.json"]) == 0
+    assert check_api_parity.main() == 0
+    valid_snap = tmp_path / "valid_snap.json"
+    generate_api_snapshot.generate_snapshot(output_path=str(valid_snap))
+    assert check_api_parity.main(str(valid_snap)) == 0
+    assert check_api_parity.main(argv=["--check", "--snapshot", str(valid_snap)]) == 0
     assert check_api_parity.main(str(tmp_path / "missing.json")) == 1
 
     class _FakeMath:
@@ -579,7 +582,7 @@ def test_scripts_check_api_parity(tmp_path: Path) -> None:
 
     ref_missing = GhostRef(name="nope", api_path="tf.nope_xyz", kind="function")
     assert check_api_parity.verify_v005_ref(tf, ref_missing) == [
-        "Missing minimum v0.0.9 API: tf.nope_xyz"
+        "Missing minimum v0.0.11 API: tf.nope_xyz"
     ]
 
     ref_not_cls = GhostRef(name="abs", api_path="tf.abs", kind="class")
@@ -647,7 +650,7 @@ def test_scripts_check_api_parity(tmp_path: Path) -> None:
 
     v005_test_snap = tmp_path / "v005_test.json"
     v005_test_snap.write_text(
-        '{"target": "tensorflow", "version": "2.21.0", "categories": {"array": ['
+        '{"target": "tensorflow", "version": "2.22.0", "categories": {"array": ['
         '{"name": "DoclessCls", "api_path": "tf.DoclessCls", "kind": "class", "params": []},'
         '{"name": "ExemptItem", "api_path": "tf.ExemptItem", "kind": "class", "params": []},'
         '{"name": "Dense", "api_path": "tf.keras.layers.Dense", "kind": "class", "params": []}'
@@ -703,11 +706,25 @@ def test_scripts_generate_api_snapshot(tmp_path: Path) -> None:
     assert live_api["fn"]["type"] == "function"
     assert live_api["const"]["type"] == "value"
 
+    in_mem_default = generate_api_snapshot.generate_snapshot()
+    assert "Tensor" in in_mem_default
+
     eco_file = tmp_path / "tf_eco.json"
     eco_file.write_text(
         '{"categories": {"ops": ['
-        '{"api_path": "tf.math.add", "kind": "function"},'
+        '{"api_path": "tf.math.add", "kind": "function", "aliases": ["tf.add", 123]},'
         '{"api_path": "tf.Tensor", "kind": "class"},'
+        '{"api_path": "tf.Tensor.eval", "kind": "method"},'
+        '{"api_path": "tf.orphan", "kind": "method"},'
+        '{"api_path": "tf.Tensor.child", "kind": "value"},'
+        '{"api_path": "tf.leafval", "kind": "value"},'
+        '{"api_path": "tf.leafval", "kind": "module"},'
+        '{"api_path": "tf.math", "kind": "module"},'
+        '{"api_path": "tf.math", "kind": "function"},'
+        '{"api_path": "tf.Parent.sub", "kind": "function"},'
+        '{"api_path": "tf.Parent", "kind": "class"},'
+        '{"api_path": "keras.layers.Custom", "kind": "class"},'
+        '{"api_path": null, "kind": "function"},'
         '{"api_path": "other.ignore", "kind": "function"}'
         "]}}",
         encoding="utf-8",
@@ -732,6 +749,23 @@ def test_scripts_generate_api_snapshot(tmp_path: Path) -> None:
     bad_eco = tmp_path / "bad_eco.json"
     bad_eco.write_text('{"categories": "invalid"}', encoding="utf-8")
     assert generate_api_snapshot.build_api_from_ecosystem_snapshot(str(bad_eco)) == {}
+    assert "Tensor" in generate_api_snapshot.build_in_memory_tf_api_tree(
+        keras_snapshot_path=str(tmp_path / "missing_keras.json")
+    )
+    assert "Tensor" in generate_api_snapshot.build_in_memory_tf_api_tree(
+        keras_snapshot_path=str(bad_eco)
+    )
+    custom_keras = tmp_path / "custom_keras.json"
+    custom_keras.write_text(
+        '{"categories": {"layers": ['
+        '{"api_path": "keras.layers.CustomK", "kind": "class", "aliases": ["keras.CustomKAlias", 1]},'
+        '{"api_path": null, "kind": "class"}'
+        "]}}",
+        encoding="utf-8",
+    )
+    assert "keras" in generate_api_snapshot.build_in_memory_tf_api_tree(
+        keras_snapshot_path=str(custom_keras)
+    )
 
     from unittest.mock import patch
 
@@ -741,11 +775,12 @@ def test_scripts_generate_api_snapshot(tmp_path: Path) -> None:
     with patch.object(
         generate_api_snapshot,
         "resolve_snapshot_path",
-        return_value=Err(SnapshotNotFoundFault(target="tensorflow_v2.21.0.json")),
+        return_value=Err(SnapshotNotFoundFault(target="tensorflow_v2.22.0.json")),
     ):
         assert (
-            "tensorflow_v2.21.0.json" in generate_api_snapshot._resolve_default_ecosystem_snapshot()
+            "tensorflow_v2.22.0.json" in generate_api_snapshot._resolve_default_ecosystem_snapshot()
         )
+        assert "keras_v3.16.0.json" in generate_api_snapshot._resolve_default_keras_snapshot()
 
 
 def test_scripts_rebuild_api_and_init(tmp_path: Path) -> None:
@@ -757,6 +792,7 @@ def test_scripts_rebuild_api_and_init(tmp_path: Path) -> None:
     counts = rebuild_api.main()
     assert counts["math"] > 0
     assert counts["top_level"] > 0
+    assert rebuild_api.find_paths({}, "abs", depth=3) == []
 
     nl = chr(10)
     empty_py = tmp_path / "empty.py"
@@ -801,6 +837,12 @@ def test_scripts_rebuild_api_and_init(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     rebuild_api.build_api_mappings(str(mini_snap), str(mini_init))
+    rebuilt_in_mem = rebuild_init.main(
+        snapshot_path=None,
+        init_path=str(mini_init),
+        write=False,
+    )
+    assert "def zeta(" in rebuilt_in_mem
     rebuilt_no_write = rebuild_init.main(
         snapshot_path=str(mini_snap),
         init_path=str(mini_init),
@@ -923,17 +965,18 @@ def test_ci_workflow_configuration() -> None:
 
     req_runtime = (repo_root / "requirements.txt").read_text(encoding="utf-8")
     req_runtime_lines = [line.strip() for line in req_runtime.splitlines() if line.strip()]
-    assert len(req_runtime_lines) == 3
-    assert "ml_switcheroo_ir-0.0.10-py3-none-any.whl" in req_runtime
-    assert "ml_switcheroo_compiler-0.0.5-py3-none-any.whl" in req_runtime
+    assert len(req_runtime_lines) == 4
+    assert "ml_switcheroo_types-0.0.2-py3-none-any.whl" in req_runtime
+    assert "ml_switcheroo_ir-0.0.12-py3-none-any.whl" in req_runtime
+    assert "ml_switcheroo_compiler-0.0.7-py3-none-any.whl" in req_runtime
     assert (
         "zero-keras @ "
-        "https://github.com/SamuelMarks/zero-keras/releases/download/v3.15.1/"
-        "zero_keras-3.15.1-py3-none-any.whl"
+        "https://github.com/SamuelMarks/zero-keras/releases/download/v3.16.0/"
+        "zero_keras-3.16.0-py3-none-any.whl"
     ) in req_runtime
 
     req_test = (repo_root / "requirements-test.txt").read_text(encoding="utf-8")
-    assert "ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" in req_test
+    assert "ml_ecosystem_snapshots-0.0.11-py3-none-any.whl" in req_test
     assert "pytest" in req_test
 
     req_dev = (repo_root / "requirements-dev.txt").read_text(encoding="utf-8")

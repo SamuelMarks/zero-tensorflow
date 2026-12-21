@@ -1,31 +1,75 @@
 """GHC Core-style typeclass witness dictionaries, algebraic codecs, and monoids for `zero_tensorflow`.
 
-Provides explicit frozen witness dictionaries built on `ml_switcheroo_ir.typeclasses` and
+Provides explicit frozen witness dictionaries built on Tier-0 `ml_switcheroo_types.typeclasses` and
 `zero_keras.typeclasses` for `TensorShape`, `Tensor`, `Variable`, `SparseTensor`, `RaggedTensor`,
 `IndexedSlices`, `DType`, `DeviceSpec`, and serialization payloads without reflection or `cast`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import TypeAlias
 
 from zero_tensorflow._typing import ShapeTuple
 from zero_tensorflow.core_tensor import Tensor, Variable, _to_tensor, to_dtype
-from zero_tensorflow.dtypes import _DTYPE_LOOKUP, DType
+from zero_tensorflow.dtypes import _DTYPE_LOOKUP, DType, resolve_dtype_alias
 from zero_tensorflow.ragged import RaggedTensor
 from zero_tensorflow.sparse import SparseTensor
 from zero_tensorflow.spec_types import DeviceSpec, IndexedSlices, TensorShape
 
 from ml_switcheroo_compiler.core.device import Device, DeviceType
 from ml_switcheroo_compiler.core.dtype import DType as MscDType
-from ml_switcheroo_ir.typeclasses import (
+from ml_switcheroo_types import (
+    DEVICE_EQ as TIER0_DEVICE_EQ,
+)
+from ml_switcheroo_types import (
+    DEVICE_HASH as TIER0_DEVICE_HASH,
+)
+from ml_switcheroo_types import (
+    DEVICE_ORD as TIER0_DEVICE_ORD,
+)
+from ml_switcheroo_types import (
+    DEVICE_STR_CODEC as TIER0_DEVICE_STR_CODEC,
+)
+from ml_switcheroo_types import (
+    DTYPE_EQ as TIER0_DTYPE_EQ,
+)
+from ml_switcheroo_types import (
+    DTYPE_HASH as TIER0_DTYPE_HASH,
+)
+from ml_switcheroo_types import (
+    DTYPE_ORD as TIER0_DTYPE_ORD,
+)
+from ml_switcheroo_types import (
+    DTYPE_PRETTY as TIER0_DTYPE_PRETTY,
+)
+from ml_switcheroo_types import (
+    DTYPE_STR_CODEC as TIER0_DTYPE_STR_CODEC,
+)
+from ml_switcheroo_types import (
+    TENSOR_SHAPE_EQ as TIER0_TENSOR_SHAPE_EQ,
+)
+from ml_switcheroo_types import (
+    TENSOR_SHAPE_HASH as TIER0_TENSOR_SHAPE_HASH,
+)
+from ml_switcheroo_types import (
+    TENSOR_SHAPE_MONOID as TIER0_TENSOR_SHAPE_MONOID,
+)
+from ml_switcheroo_types import (
+    TENSOR_SHAPE_ORD as TIER0_TENSOR_SHAPE_ORD,
+)
+from ml_switcheroo_types import (
+    parse_device_spec,
+    parse_dtype_result,
+)
+from ml_switcheroo_types.typeclasses import (
     BOOL_ALL_MONOID,
     BOOL_ANY_MONOID,
     INT_EQ,
     INT_ORD,
     INT_SUM_MONOID,
     STR_EQ,
+    STR_HASH,
     STR_ORD,
     Codec,
     CodecError,
@@ -47,6 +91,17 @@ from ml_switcheroo_ir.typeclasses import (
     Validation,
     and_then,
     ap_validation,
+    contramap_hash,
+    contramap_ord,
+    decode_numeric_list,
+    decode_opt_bool,
+    decode_opt_float,
+    decode_opt_int,
+    decode_opt_shape,
+    decode_opt_str,
+    decode_req_float,
+    decode_req_int,
+    decode_req_str,
     fold_result,
     fold_validation,
     map_err,
@@ -54,7 +109,9 @@ from ml_switcheroo_ir.typeclasses import (
     map_validation,
     traverse_result,
     traverse_validation_ne,
+    tuple_eq,
     tuple_monoid,
+    tuple_ord,
     value_or,
     zip_validation2,
     zip_validation3,
@@ -65,13 +122,6 @@ from zero_keras.typeclasses import (
     SHAPE_TUPLE_HASH,
     SHAPE_TUPLE_MONOID,
     SHAPE_TUPLE_ORD,
-    decode_opt_bool,
-    decode_opt_float,
-    decode_opt_int,
-    decode_opt_shape,
-    decode_opt_str,
-    decode_req_float,
-    decode_req_int,
 )
 from zero_keras.types import ConfigDict, ConfigValue
 
@@ -138,26 +188,46 @@ TF_TENSOR_SHAPE_MONOID: Monoid[TensorShape] = Monoid(
     semigroup=Semigroup(combine=_combine_tf_shapes),
 )
 
-DTYPE_EQ: Eq[DType] = Eq(eq=lambda lhs, rhs: lhs.name == rhs.name)
+
+def _dtype_name_key(tf_dt: DType) -> str:
+    """Extract canonical TensorFlow `DType.name` for `Eq`/`Ord`/`Hash` projections.
+
+    Args:
+        tf_dt: TensorFlow `DType` descriptor.
+
+    Returns:
+        str: Canonical TensorFlow dtype name.
+    """
+    return tf_dt.name
+
+
+DTYPE_ORD: Ord[DType] = contramap_ord(STR_ORD, _dtype_name_key)
+DTYPE_EQ: Eq[DType] = DTYPE_ORD.eq_witness
+DTYPE_HASH: HashableWitness[DType] = contramap_hash(STR_HASH, _dtype_name_key)
+DTYPE_PRETTY: Pretty[DType] = Pretty(
+    render=lambda tf_dt: (
+        TIER0_DTYPE_PRETTY.render(tf_dt.as_tier0_dtype)
+        if tf_dt.name == tf_dt.as_tier0_dtype.value
+        else tf_dt.name
+    ),
+)
 
 
 def _device_specs_equal(lhs: DeviceSpec, rhs: DeviceSpec) -> bool:
-    """Compare two `DeviceSpec` instances structurally across all 5 coordinates.
+    """Compare two `DeviceSpec` instances structurally across all 5 coordinates via Tier-0 `DEVICE_EQ`.
 
     Args:
         lhs: Left `DeviceSpec`.
         rhs: Right `DeviceSpec`.
 
     Returns:
-        bool: `True` when job, replica, task, device_type, and device_index match.
+        bool: `True` when job, replica, task, and Tier-0 `(device_type, device_index)` match.
     """
     return (
         lhs.job == rhs.job
         and lhs.replica == rhs.replica
         and lhs.task == rhs.task
-        and (lhs.device_type or "CPU") == (rhs.device_type or "CPU")
-        and (lhs.device_index if lhs.device_index is not None else 0)
-        == (rhs.device_index if rhs.device_index is not None else 0)
+        and TIER0_DEVICE_EQ.eq(lhs.to_tier0_device(), rhs.to_tier0_device())
     )
 
 
@@ -305,7 +375,7 @@ TF_DTYPE_CODEC: Codec[MscDType, DType] = Codec(
 
 
 def parse_tf_dtype_wire(wire: str) -> Result[CodecError, DType]:
-    """Validate and decode a wire dtype name string into `Result[CodecError, DType]`.
+    """Validate and decode a wire dtype name string via `resolve_dtype_alias` / Tier-0 `parse_dtype_result`.
 
     Args:
         wire: Candidate TensorFlow dtype string (e.g., `'float32'`, `'int64'`, `'bfloat16'`).
@@ -313,9 +383,9 @@ def parse_tf_dtype_wire(wire: str) -> Result[CodecError, DType]:
     Returns:
         Result[CodecError, DType]: `Ok(DType)` if valid, else `Err(CodecError)`.
     """
-    clean = wire.strip().lower()
-    if clean in _DTYPE_LOOKUP:
-        return Ok(to_dtype(clean))
+    resolved = resolve_dtype_alias(wire)
+    if resolved is not None:
+        return Ok(to_dtype(resolved))
     return Err(
         CodecError(
             path=("dtype",),
@@ -330,6 +400,7 @@ TF_DTYPE_WIRE_CODEC: Codec[str, DType] = Codec(
     encode=lambda dt: dt.name,
     decode=parse_tf_dtype_wire,
 )
+DTYPE_STR_CODEC: Codec[str, DType] = TF_DTYPE_WIRE_CODEC
 
 
 def _encode_tf_device_to_compiler(spec: DeviceSpec) -> Device:
@@ -372,7 +443,7 @@ def parse_tf_device_wire(wire: str) -> Result[CodecError, DeviceSpec]:
     """Validate and decode a TensorFlow device string into `Result[CodecError, DeviceSpec]`.
 
     Args:
-        wire: Device string (`'/device:CPU:0'`, `'/job:worker/task:0/device:GPU:1'`, or `'CPU:0'`).
+        wire: Device string (`'/device:CPU:0'`, `'/job:worker/task:0/device:GPU:1'`, or `'cuda:0'`).
 
     Returns:
         Result[CodecError, DeviceSpec]: `Ok(DeviceSpec)` if valid, else `Err(CodecError)`.
@@ -415,84 +486,6 @@ TF_DEVICE_WIRE_CODEC: Codec[str, DeviceSpec] = Codec(
     decode=parse_tf_device_wire,
 )
 
-
-def decode_req_str(cfg: ConfigPayload, key: str) -> Result[CodecError, str]:
-    """Decode a required string field `key` from a configuration mapping without `cast`.
-
-    Args:
-        cfg: Source configuration mapping.
-        key: Required string field key.
-
-    Returns:
-        Result[CodecError, str]: `Ok(str)` or `Err(CodecError)`.
-    """
-    if key not in cfg:
-        return Err(
-            CodecError(
-                path=(key,),
-                expected="str",
-                actual_description="missing",
-                message=f"Required string field '{key}' is missing.",
-            )
-        )
-    raw = cfg[key]
-    if isinstance(raw, str):
-        return Ok(raw)
-    return Err(
-        CodecError(
-            path=(key,),
-            expected="str",
-            actual_description=str(type(raw)),
-            message=f"Field '{key}' must be a str.",
-        )
-    )
-
-
-def decode_numeric_list(cfg: ConfigPayload, key: str) -> Result[CodecError, list[float]]:
-    """Decode a required sequence of numeric values at `key` into `list[float]`.
-
-    Args:
-        cfg: Source configuration mapping.
-        key: Field key holding a list or tuple of numbers.
-
-    Returns:
-        Result[CodecError, list[float]]: `Ok(list[float])` or `Err(CodecError)`.
-    """
-    if key not in cfg:
-        return Err(
-            CodecError(
-                path=(key,),
-                expected="sequence of float",
-                actual_description="missing",
-                message=f"Required numeric list field '{key}' is missing.",
-            )
-        )
-    raw = cfg[key]
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        values: list[float] = []
-        for idx, item in enumerate(raw):
-            if isinstance(item, (int, float)) and not isinstance(item, bool):
-                values.append(float(item))
-            else:
-                return Err(
-                    CodecError(
-                        path=(key, str(idx)),
-                        expected="int | float",
-                        actual_description=str(type(item)),
-                        message=f"Invalid numeric element at {key}[{idx}].",
-                    )
-                )
-        return Ok(values)
-    return Err(
-        CodecError(
-            path=(key,),
-            expected="sequence of float",
-            actual_description=str(type(raw)),
-            message=f"Field '{key}' must be a list or tuple of numbers.",
-        )
-    )
-
-
 TENSOR_TUPLE_MONOID: Monoid[tuple[Tensor, ...]] = tuple_monoid()
 
 __all__ = [
@@ -507,6 +500,10 @@ __all__ = [
     "ConfigValue",
     "DEVICE_SPEC_EQ",
     "DTYPE_EQ",
+    "DTYPE_HASH",
+    "DTYPE_ORD",
+    "DTYPE_PRETTY",
+    "DTYPE_STR_CODEC",
     "Endo",
     "Eq",
     "Err",
@@ -531,6 +528,7 @@ __all__ = [
     "SHAPE_TUPLE_ORD",
     "SPARSE_TENSOR_EQ",
     "STR_EQ",
+    "STR_HASH",
     "STR_ORD",
     "Semigroup",
     "TENSOR_TUPLE_MONOID",
@@ -543,6 +541,19 @@ __all__ = [
     "TF_TENSOR_SHAPE_MONOID",
     "TF_TENSOR_SHAPE_ORD",
     "TF_VARIABLE_EQ",
+    "TIER0_DEVICE_EQ",
+    "TIER0_DEVICE_HASH",
+    "TIER0_DEVICE_ORD",
+    "TIER0_DEVICE_STR_CODEC",
+    "TIER0_DTYPE_EQ",
+    "TIER0_DTYPE_HASH",
+    "TIER0_DTYPE_ORD",
+    "TIER0_DTYPE_PRETTY",
+    "TIER0_DTYPE_STR_CODEC",
+    "TIER0_TENSOR_SHAPE_EQ",
+    "TIER0_TENSOR_SHAPE_HASH",
+    "TIER0_TENSOR_SHAPE_MONOID",
+    "TIER0_TENSOR_SHAPE_ORD",
     "ShapeTuple",
     "Valid",
     "Validation",
@@ -562,10 +573,14 @@ __all__ = [
     "map_err",
     "map_result",
     "map_validation",
+    "parse_device_spec",
+    "parse_dtype_result",
     "parse_tf_device_wire",
     "parse_tf_dtype_wire",
     "traverse_result",
     "traverse_validation_ne",
+    "tuple_eq",
+    "tuple_ord",
     "value_or",
     "zip_validation2",
     "zip_validation3",

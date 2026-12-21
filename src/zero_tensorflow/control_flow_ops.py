@@ -4296,11 +4296,11 @@ class version:
     """TensorFlow `version` namespace."""
 
     COMPILER_VERSION: str = "Clang 15.0.0"
-    GIT_VERSION: str = "v2.21.0"
+    GIT_VERSION: str = "v2.22.0"
     GRAPH_DEF_VERSION: int = 1942
     GRAPH_DEF_VERSION_MIN_CONSUMER: int = 0
     GRAPH_DEF_VERSION_MIN_PRODUCER: int = 0
-    VERSION: str = "2.21.0"
+    VERSION: str = "2.22.0"
 
 
 class xla:

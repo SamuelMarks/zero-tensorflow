@@ -9,6 +9,13 @@ import zero_tensorflow.core_tensor as _ct
 from zero_tensorflow._typing import DTypeLike, TensorCompatible, TensorOperand
 
 import ml_switcheroo_compiler.core.dtype as dt
+from ml_switcheroo_types import (
+    DType as Tier0DType,
+)
+from ml_switcheroo_types import (
+    Ok,
+    parse_dtype_result,
+)
 
 from zero_keras import ops as _ops  # isort: skip
 
@@ -125,6 +132,7 @@ class DType(str):
 
     _tf_name: str
     _msc_dtype: dt.DType
+    _tier0_dtype: Tier0DType
     _is_quantized_flag: builtins.bool
     _enum_id: int
 
@@ -171,9 +179,13 @@ class DType(str):
             DType: Initialized `DType` instance.
         """
         raw_str = value.value if isinstance(value, dt.DType) else str(value)
+        resolved_tf_name = _tf_name if _tf_name is not None else raw_str
+        parsed_t0 = parse_dtype_result(resolved_tf_name)
+        tier0_dt = parsed_t0.value if isinstance(parsed_t0, Ok) else Tier0DType(raw_str)
         obj = super().__new__(cls, raw_str)
-        obj._tf_name = _tf_name if _tf_name is not None else raw_str
+        obj._tf_name = resolved_tf_name
         obj._msc_dtype = dt.DType(raw_str)
+        obj._tier0_dtype = tier0_dt
         obj._is_quantized_flag = _is_quantized
         obj._enum_id = _enum_id
         return obj
@@ -223,6 +235,15 @@ class DType(str):
             dt.DType: Backing compiler `DType`.
         """
         return self._msc_dtype
+
+    @property
+    def as_tier0_dtype(self) -> Tier0DType:
+        """Return the backing Tier-0 `ml_switcheroo_types.DType` enum member.
+
+        Returns:
+            Tier0DType: Backing Tier-0 `DType`.
+        """
+        return self._tier0_dtype
 
     @property
     def is_floating(self) -> builtins.bool:
@@ -487,6 +508,29 @@ _DTYPE_LOOKUP: dict[dt.DType | str | type, DType] = {
     dt.DType.Bool: bool,
     dt.DType.String: string,
 }
+
+
+def resolve_dtype_alias(raw: str) -> DType | None:
+    """Resolve a TensorFlow or Tier-0 string dtype alias into a `zero_tensorflow.dtypes.DType`.
+
+    Delegates non-TensorFlow shorthand aliases (e.g. `'f32'`, `'bf16'`, `'i64'`, `'torch.float32'`)
+    to `ml_switcheroo_types.parse_dtype_result`.
+
+    Args:
+        raw: Candidate data type alias string.
+
+    Returns:
+        DType | None: Resolved `DType` descriptor if recognized, else `None`.
+    """
+    normalized = raw.strip().lower()
+    if normalized in _DTYPE_LOOKUP:
+        return _DTYPE_LOOKUP[normalized]
+    parsed = parse_dtype_result(normalized)
+    if isinstance(parsed, Ok):
+        val_key = parsed.value.value
+        if val_key in _DTYPE_LOOKUP:
+            return _DTYPE_LOOKUP[val_key]
+    return None
 
 
 def as_dtype(type_value: DTypeLike | type | TensorOperand = None) -> DType:

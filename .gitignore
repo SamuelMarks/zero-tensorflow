@@ -53,6 +53,8 @@ coverage.xml
 .pytest_cache/
 cover/
 coverage.json
+snapshots/
+snapshots/*.json
 
 # Translations
 *.mo

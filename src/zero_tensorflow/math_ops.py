@@ -4060,7 +4060,7 @@ def matmul(
     Returns:
         Tensor: Matrix product tensor.
     """
-    del a_is_sparse, b_is_sparse, output_type, grad_a, grad_b, name
+    del a_is_sparse, b_is_sparse, grad_a, grad_b, name
     t_a = _to_tensor(a)
     t_b = _to_tensor(b)
     if (transpose_a or adjoint_a) and len(t_a.shape) >= 2:
@@ -4075,7 +4075,10 @@ def matmul(
         t_b = _to_tensor(_k_ops.transpose(t_b, perm_b))
         if adjoint_b:
             t_b = _ops.conj(t_b)
-    return _wrap_tensor(_k_ops.matmul(t_a, t_b))
+    res = _k_ops.matmul(t_a, t_b)
+    if output_type is not None:
+        res = _k_ops.cast(res, to_dtype(output_type).value)
+    return _wrap_tensor(res)
 
 
 reduce_max = math.reduce_max

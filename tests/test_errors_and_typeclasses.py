@@ -36,9 +36,17 @@ from zero_tensorflow.errors_adt import (
 from zero_tensorflow.typeclasses import (
     DEVICE_SPEC_EQ,
     DTYPE_EQ,
+    DTYPE_HASH,
+    DTYPE_ORD,
+    DTYPE_PRETTY,
+    DTYPE_STR_CODEC,
     INDEXED_SLICES_EQ,
+    INT_EQ,
+    INT_ORD,
     RAGGED_TENSOR_EQ,
     SPARSE_TENSOR_EQ,
+    STR_EQ,
+    STR_ORD,
     TENSOR_TUPLE_MONOID,
     TF_DEVICE_CODEC,
     TF_DEVICE_WIRE_CODEC,
@@ -49,10 +57,32 @@ from zero_tensorflow.typeclasses import (
     TF_TENSOR_SHAPE_MONOID,
     TF_TENSOR_SHAPE_ORD,
     TF_VARIABLE_EQ,
+    TIER0_DEVICE_EQ,
+    TIER0_DEVICE_HASH,
+    TIER0_DEVICE_ORD,
+    TIER0_DEVICE_STR_CODEC,
+    TIER0_DTYPE_EQ,
+    TIER0_DTYPE_HASH,
+    TIER0_DTYPE_ORD,
+    TIER0_DTYPE_PRETTY,
+    TIER0_DTYPE_STR_CODEC,
+    TIER0_TENSOR_SHAPE_EQ,
+    TIER0_TENSOR_SHAPE_HASH,
+    TIER0_TENSOR_SHAPE_MONOID,
+    TIER0_TENSOR_SHAPE_ORD,
     decode_numeric_list,
+    decode_opt_bool,
+    decode_opt_float,
+    decode_opt_int,
+    decode_opt_shape,
+    decode_opt_str,
+    decode_req_float,
+    decode_req_int,
     decode_req_str,
     parse_tf_device_wire,
     parse_tf_dtype_wire,
+    tuple_eq,
+    tuple_ord,
 )
 
 import pytest
@@ -267,15 +297,60 @@ def test_typeclasses_eq_ord_monoid_and_codecs() -> None:
     assert isinstance(parse_tf_device_wire("   "), Err)
     assert isinstance(parse_tf_device_wire("/job:worker"), Err)
 
-    # Config payload decoders
+    # Config payload decoders & Tier-0 witnesses
     assert decode_req_str({"name": "dense_1"}, "name") == Ok("dense_1")
     assert isinstance(decode_req_str({}, "name"), Err)
     assert isinstance(decode_req_str({"name": 123}, "name"), Err)
+    assert decode_req_int({"units": 16}, "units") == Ok(16)
+    assert decode_opt_int({"units": 8}, "units") == Ok(8)
+    assert decode_req_float({"lr": 0.01}, "lr") == Ok(0.01)
+    assert decode_opt_float({}, "lr", default=0.1) == Ok(0.1)
+    assert decode_opt_str({"tag": "v1"}, "tag") == Ok("v1")
+    assert decode_opt_bool({"flag": True}, "flag") == Ok(True)
+    assert decode_opt_shape({"shape": [2, None]}, "shape") == Ok((2, None))
 
-    assert decode_numeric_list({"w": [1, 2.5]}, "w") == Ok([1.0, 2.5])
+    assert decode_numeric_list({"w": [1, 2.5]}, "w") == Ok((1.0, 2.5))
     assert isinstance(decode_numeric_list({}, "w"), Err)
     assert isinstance(decode_numeric_list({"w": "not_seq"}, "w"), Err)
     assert isinstance(decode_numeric_list({"w": [1.0, True]}, "w"), Err)
+
+    assert DTYPE_ORD.compare(tf.bfloat16, tf.float32) == Ordering.LT
+    assert DTYPE_HASH.hash_value(tf.float32) == DTYPE_HASH.hash_value(tf.dtypes.as_dtype("f32"))
+    assert DTYPE_PRETTY.render(tf.float32) == "float32"
+    assert DTYPE_PRETTY.render(tf.resource) == "resource"
+    assert DTYPE_STR_CODEC.decode("bf16") == Ok(tf.bfloat16)
+
+    int_tup_eq = tuple_eq(INT_EQ)
+    int_tup_ord = tuple_ord(INT_ORD)
+    assert int_tup_eq.eq((1, 2), (1, 2)) is True
+    assert int_tup_ord.compare((1, 2), (1, 3)) == Ordering.LT
+    assert STR_EQ.eq("a", "a") is True
+    assert STR_ORD.compare("a", "b") == Ordering.LT
+
+    t0_s1 = tf.TensorShape([2, 3]).to_tier0_shape()
+    t0_s2 = tf.TensorShape([4]).to_tier0_shape()
+    assert TIER0_TENSOR_SHAPE_EQ.eq(t0_s1, t0_s1) is True
+    assert TIER0_TENSOR_SHAPE_ORD.compare(t0_s1, t0_s2) == Ordering.LT
+    assert isinstance(TIER0_TENSOR_SHAPE_HASH.hash_value(t0_s1), int)
+    assert TIER0_TENSOR_SHAPE_MONOID.semigroup.combine(t0_s1, t0_s2).dims == (2, 3, 4)
+
+    t0_d1 = tf.DeviceSpec.from_string("/CPU:0").to_tier0_device()
+    t0_d2 = tf.DeviceSpec.from_string("cuda:0").to_tier0_device()
+    assert TIER0_DEVICE_EQ.eq(t0_d1, t0_d1) is True
+    assert TIER0_DEVICE_ORD.compare(t0_d1, t0_d2) != Ordering.EQ
+    assert isinstance(TIER0_DEVICE_HASH.hash_value(t0_d1), int)
+    assert isinstance(TIER0_DEVICE_STR_CODEC.encode(t0_d1), str)
+
+    assert TIER0_DTYPE_EQ.eq(tf.float32.as_tier0_dtype, tf.float32.as_tier0_dtype) is True
+    assert (
+        TIER0_DTYPE_ORD.compare(tf.bfloat16.as_tier0_dtype, tf.float32.as_tier0_dtype)
+        == Ordering.LT
+    )
+    assert isinstance(TIER0_DTYPE_HASH.hash_value(tf.float32.as_tier0_dtype), int)
+    assert TIER0_DTYPE_PRETTY.render(tf.float32.as_tier0_dtype) == "float32"
+    assert TIER0_DTYPE_STR_CODEC.encode(tf.float32.as_tier0_dtype) == "float32"
+    cuda_wire = parse_tf_device_wire("cuda:0")
+    assert isinstance(cuda_wire, Ok) and cuda_wire.value.device_type == "GPU"
 
 
 def test_total_boundary_parsers_in_typing() -> None:

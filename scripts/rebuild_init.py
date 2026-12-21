@@ -8,6 +8,8 @@ import json
 from collections.abc import Mapping
 from typing import TypeAlias
 
+from scripts.generate_api_snapshot import build_in_memory_tf_api_tree
+
 SnapshotEntry: TypeAlias = "Mapping[str, str | Mapping[str, SnapshotEntry]]"
 
 _OVERRIDES: dict[str, list[str]] = {
@@ -70,7 +72,7 @@ def _get_subcontents(
     """Return the `contents` mapping for `mod_name` in `api`.
 
     Args:
-        api: Loaded `tf_api.json` snapshot dictionary.
+        api: Synthesized TensorFlow API namespace dictionary.
         mod_name: Submodule name (`'math'`, `'linalg'`, `'bitwise'`).
 
     Returns:
@@ -86,7 +88,7 @@ def get_tf_paths(name: str, api: Mapping[str, SnapshotEntry]) -> list[str]:
 
     Args:
         name: Operation method name on `math`.
-        api: Loaded `tf_api.json` snapshot dictionary.
+        api: Synthesized TensorFlow API namespace dictionary.
 
     Returns:
         list[str]: Target relative paths (e.g., `['math.abs', 'abs']`).
@@ -136,7 +138,7 @@ def rebuild_init_source(
 
     Args:
         source: Full Python source code of `src/zero_tensorflow/math_ops.py` or `__init__.py`.
-        api: Loaded `tf_api.json` snapshot dictionary.
+        api: Synthesized TensorFlow API namespace dictionary.
 
     Returns:
         str: Updated Python source code.
@@ -193,22 +195,25 @@ def rebuild_init_source(
 
 
 def main(
-    snapshot_path: str = "snapshots/tf_api.json",
+    snapshot_path: str | None = None,
     init_path: str = "src/zero_tensorflow/math_ops.py",
     write: bool = False,
 ) -> str:
-    """Load `init_path` and `snapshot_path`, rebuild the source, and optionally write it.
+    """Load `init_path` and in-memory TensorFlow namespace tree, rebuild source, and optionally write it.
 
     Args:
-        snapshot_path: Path to `snapshots/tf_api.json`.
+        snapshot_path: Optional explicit JSON snapshot override (`None` synthesizes in memory).
         init_path: Path to `src/zero_tensorflow/math_ops.py`.
         write: Whether to overwrite `init_path` on disk.
 
     Returns:
         str: Rebuilt Python source string.
     """
-    with open(snapshot_path, encoding="utf-8") as f:
-        api: Mapping[str, SnapshotEntry] = json.load(f)
+    if snapshot_path is None:
+        api: Mapping[str, SnapshotEntry] = build_in_memory_tf_api_tree()
+    else:
+        with open(snapshot_path, encoding="utf-8") as f:
+            api = json.load(f)
     with open(init_path, encoding="utf-8") as f:
         source = f.read()
 

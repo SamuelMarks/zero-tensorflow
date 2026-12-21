@@ -846,9 +846,20 @@ def test_array_ops_behavioral() -> None:
     cplx1 = tf.complex(Tensor([1.0, 3.0]), Tensor([2.0, 4.0]))
     assert cplx1 is not None and cplx1.shape == (2,)
 
-    assert tf.constant(None) is None
+    from zero_tensorflow.errors_adt import ZeroTensorFlowError
+
+    with pytest.raises(ZeroTensorFlowError):
+        tf.constant(None)
+    with pytest.raises(ZeroTensorFlowError):
+        tf.constant(Tensor())
+    with pytest.raises(ZeroTensorFlowError):
+        tf.constant([1.0, 2.0], dtype="not_a_valid_dtype")
+    with pytest.raises(ZeroTensorFlowError):
+        tf.constant([1.0, 2.0], shape=(-1, 2))
+    with pytest.raises(ZeroTensorFlowError):
+        tf.constant([1.0, 2.0], shape=(3,))
     c_arr = tf.constant([1.0, 2.0])
-    assert c_arr is not None and c_arr.shape == (2,)
+    assert c_arr.shape == (2,)
 
     class _FakeConstArray:
         """Pure-Python 1-D `ArrayLikeProtocol` test helper for `tf.constant`."""
@@ -888,15 +899,15 @@ def test_array_ops_behavioral() -> None:
             return 1.0
 
     c_proto = tf.constant(_FakeConstArray())
-    assert c_proto is not None and c_proto.shape == (2,)
+    assert c_proto.shape == (2,)
     c_fill = tf.constant(5.0, shape=(2, 2))
-    assert c_fill is not None and c_fill.shape == (2, 2)
+    assert c_fill.shape == (2, 2)
     c_resh = tf.constant([1.0, 2.0, 3.0, 4.0], shape=(2, 2))
-    assert c_resh is not None and c_resh.shape == (2, 2)
+    assert c_resh.shape == (2, 2)
 
     assert tf.convert_to_tensor(None) is None
     ctt = tf.convert_to_tensor([1.0, 2.0], dtype_hint=tf.float32)
-    assert ctt is not None and ctt.dtype == tf.float32
+    assert ctt.dtype == tf.float32
 
     assert tf.Tensor(tf.constant_initializer(3.0)((2,))).shape == (2,)
     assert tf.Tensor(tf.ones_initializer()((2,))).shape == (2,)

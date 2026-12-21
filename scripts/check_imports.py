@@ -12,6 +12,7 @@ from pathlib import Path
 ALLOWED_3RD_PARTY: set[str] = {
     "ml_switcheroo_compiler",
     "ml_switcheroo_ir",
+    "ml_switcheroo_types",
     "zero_keras",
 }
 

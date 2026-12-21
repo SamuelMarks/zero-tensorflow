@@ -8,6 +8,7 @@ import hashlib
 import itertools
 import math
 from collections.abc import Mapping, Sequence
+from typing import overload
 
 from zero_tensorflow._typing import (
     ArrayLikeProtocol,
@@ -15,6 +16,7 @@ from zero_tensorflow._typing import (
     NestedTensorData,
     NumpyConvertibleProtocol,
     ScalarValue,
+    TensorCompatible,
     TensorOperand,
     as_operand,
 )
@@ -39,6 +41,13 @@ from zero_tensorflow.dtypes import (
     uint32,
     uint64,
     variant,
+)
+from zero_tensorflow.errors_adt import (
+    ConfigurationFault,
+    DTypeResolutionFault,
+    ShapeUnificationFault,
+    ZeroTensorFlowTypeError,
+    ZeroTensorFlowValueError,
 )
 from zero_tensorflow.linalg_ops import linalg
 from zero_tensorflow.sparse import SparseTensor
@@ -799,7 +808,7 @@ def constant(
     dtype: DTypeLike = None,
     shape: Sequence[int] | None = None,
     name: str = "Const",
-) -> Tensor | None:
+) -> Tensor:
     """Create a constant `Tensor` from a tensor-like object.
 
     Args:
@@ -809,22 +818,119 @@ def constant(
         name: Optional name for the tensor.
 
     Returns:
-        Tensor | None: Constant `Tensor`, or `None` if `value is None`.
+        Tensor: Constant `Tensor`.
+
+    Raises:
+        ZeroTensorFlowValueError: If `value` is `None`, an uninitialized `Tensor`, or `shape` is invalid.
+        ZeroTensorFlowTypeError: If `dtype` cannot be resolved to a valid TensorFlow `DType`.
     """
     del name
-    if value is None:
-        return None
+    if value is None or (isinstance(value, Tensor) and value._tensor is None):
+        raise ZeroTensorFlowValueError(
+            ConfigurationFault(
+                component="tf.constant",
+                parameter="value",
+                reason="Constant value must be an initialized non-None tensor, scalar, or sequence.",
+            )
+        )
+    resolved_dt: DType | None = None
+    if dtype is not None:
+        try:
+            resolved_dt = to_dtype(dtype)
+        except TypeError as exc:
+            raise ZeroTensorFlowTypeError(
+                DTypeResolutionFault(raw_dtype=str(dtype), reason=str(exc))
+            ) from exc
     if isinstance(value, ArrayLikeProtocol) and not isinstance(value, (Tensor, msc_core.Tensor)):
         value = value.tolist()
-    t = _to_tensor(value, dtype=dtype)
+    t = _to_tensor(value, dtype=resolved_dt)
     if shape is not None:
         target_shape = builtins.tuple(int(d) for d in shape)
-        if not _int_shape(t):
+        if any(d < 0 for d in target_shape):
+            raise ZeroTensorFlowValueError(
+                ShapeUnificationFault(
+                    operation="tf.constant",
+                    expected="non-negative dimensions",
+                    actual=target_shape,
+                    reason="Negative dimension size is not allowed in tf.constant shape.",
+                )
+            )
+        cur_shape = _int_shape(t)
+        if not cur_shape:
             scalar_f = _to_float(_to_py_data(t))
             t = _to_tensor(_k_ops.full(target_shape, scalar_f, dtype=t.dtype.value))
         else:
+            if math.prod(cur_shape) != math.prod(target_shape):
+                raise ZeroTensorFlowValueError(
+                    ShapeUnificationFault(
+                        operation="tf.constant",
+                        expected=str(target_shape),
+                        actual=cur_shape,
+                        reason="Cannot reshape constant value with mismatched element count.",
+                    )
+                )
             t = _to_tensor(_k_ops.reshape(t, target_shape))
     return _wrap_tensor(t)
+
+
+@overload
+def convert_to_tensor(
+    value: None = None,
+    dtype: DTypeLike = None,
+    dtype_hint: DTypeLike = None,
+    name: str | None = None,
+) -> None:
+    """Return `None` when `value` is `None`.
+
+    Args:
+        value: `None` sentinel input.
+        dtype: Optional element type for the returned tensor.
+        dtype_hint: Optional fallback element type when `dtype is None`.
+        name: Optional operation name.
+
+    Returns:
+        None: `None` when no value is supplied.
+    """
+
+
+@overload
+def convert_to_tensor(
+    value: Tensor | TensorCompatible,
+    dtype: DTypeLike = None,
+    dtype_hint: DTypeLike = None,
+    name: str | None = None,
+) -> Tensor:
+    """Convert a concrete or symbolic `Tensor` or `TensorCompatible` operand into a `Tensor`.
+
+    Args:
+        value: Non-`None` tensor, array, scalar, or sequence to convert.
+        dtype: Optional element type for the returned tensor.
+        dtype_hint: Optional fallback element type when `dtype is None`.
+        name: Optional operation name.
+
+    Returns:
+        Tensor: Converted `Tensor`.
+    """
+
+
+@overload
+def convert_to_tensor(
+    value: Tensor | TensorOperand,
+    dtype: DTypeLike = None,
+    dtype_hint: DTypeLike = None,
+    name: str | None = None,
+) -> Tensor | None:
+    """Convert an optional `TensorOperand` into a `Tensor` or `None`.
+
+    Args:
+        value: Optional tensor-like operand.
+        dtype: Optional element type for the returned tensor.
+        dtype_hint: Optional fallback element type when `dtype is None`.
+        name: Optional operation name.
+
+    Returns:
+        Tensor | None: Converted `Tensor`, or `None` if `value is None`.
+    """
 
 
 def convert_to_tensor(
@@ -1788,9 +1894,9 @@ def make_tensor_proto(
             or `None` if `values is None`.
     """
     del verify_shape, allow_broadcast
-    t = constant(values, dtype=dtype, shape=shape)
-    if t is None:
+    if values is None:
         return None
+    t = constant(values, dtype=dtype, shape=shape)
     return {
         "values": _to_py_data(t),
         "dtype": t.dtype.name,

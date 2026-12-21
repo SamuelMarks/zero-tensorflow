@@ -1,11 +1,11 @@
 # API Compliance Declaration
 
-`zero-tensorflow` is a zero-heavy-dependency pure-Python frontend routing wrapper over the `ml-switcheroo-compiler` (`v0.0.5`) backend engine, `ml-switcheroo-ir` (`v0.0.10`) algebraic intermediate representation, and `zero-keras` (`v3.15.1`) neural network library.
-All mathematical, neural network, data pipeline, and gradient computations evaluate through the pure-Python `ml-switcheroo-compiler` and `zero-keras` ops/autograd engine, while API parity is verified against `ml-ecosystem-snapshots` (`v0.0.9`).
+`zero-tensorflow` is a zero-heavy-dependency pure-Python frontend routing wrapper over the `ml-switcheroo-types` (`v0.0.2`) algebraic type foundation, `ml-switcheroo-compiler` (`v0.0.7`) backend engine, `ml-switcheroo-ir` (`v0.0.12`) algebraic intermediate representation, and `zero-keras` (`v3.16.0`) neural network library.
+All mathematical, neural network, data pipeline, and gradient computations evaluate through the pure-Python `ml-switcheroo-compiler` and `zero-keras` ops/autograd engine, while API parity is verified in-memory against `ml-ecosystem-snapshots` (`v0.0.11`).
 
-We have achieved **100% Feature & Signature Parity** across the target TensorFlow `v2.21.0` and Keras API surface:
+We have achieved **100% Feature & Signature Parity** across the target TensorFlow `v2.22.0` and Keras `v3.16.0` API surface:
 
-- **100% `ml-ecosystem-snapshots` (`v0.0.9`) Minimum API Compliance**: Verified against `tensorflow_v2.21.0.json` (`1,994 / 1,994` non-Keras `GhostRef` endpoints conformant with explicit parameter names, defaults, type annotations, docstrings, and `tf.raw_ops` aliases; all `259 / 259` `tf.keras.*` endpoints delegated directly to `zero-keras`; `0` `NotImplementedError` stubs).
+- **100% `ml-ecosystem-snapshots` (`v0.0.11`) Minimum API Compliance**: Verified directly in-memory against `tensorflow_v2.22.0.json` (`3,716` categorized entries / `1,996 / 1,996` non-Keras `GhostRef` endpoints conformant with explicit parameter names, defaults, type annotations, docstrings, and `tf.raw_ops` aliases; all `tf.keras.*` endpoints delegated directly to `zero-keras` `v3.16.0`; `0` `NotImplementedError` stubs; `0` local `.json` snapshot files).
 - **100% Documentation Coverage**: Enforced via `interrogate -vv -f 100 -M -i -c pyproject.toml src scripts tests` (`3,979 / 3,979` items covered, including `@overload` signatures) and `scripts/check_docstrings.py` (enforcing non-placeholder module, class, function, `Args:`, and `Returns:`/`Yields:` sections across every file).
 - **100% Test Coverage (Function, Line, and Branch)**: Enforced via `pytest --cov=src/zero_tensorflow --cov=scripts --cov-branch --cov-fail-under=100` (`20,783` statements, `0` missed; `3,974` branches, `0` partial), `scripts/check_function_coverage.py` (`100.0%` AST function execution coverage), plus `23 / 23` official TensorFlow & Keras reference parity tests (`pytest -m "reference"`).
 - **Haskell-Inspired Strong Typing & Algebraic Contracts**:

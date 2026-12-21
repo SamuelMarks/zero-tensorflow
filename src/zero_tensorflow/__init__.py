@@ -306,7 +306,7 @@ from zero_tensorflow.spec_types import (
     type_spec_from_value,
 )
 
-import zero_keras as keras  # isort: skip
+from zero_tensorflow import keras_bridge as keras  # isort: skip
 
 from . import (
     autograph,
@@ -356,7 +356,7 @@ int64: DType = DType.Int64
 uint8: DType = DType.UInt8
 bool: DType = DType.Bool
 
-__version__: str = "2.21.0"
+__version__: str = "2.22.0"
 
 __all__ = [
     "AggregationMethod",

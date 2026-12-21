@@ -6,6 +6,16 @@ from collections.abc import Sequence
 
 from zero_tensorflow._typing import TensorOperand
 
+from ml_switcheroo_types import (
+    ConvKernelLayout,
+    SpatialLayout,
+    StateParadigm,
+)
+
+TENSORFLOW_SPATIAL_LAYOUT: SpatialLayout = SpatialLayout.NHWC
+TENSORFLOW_CONV_KERNEL_LAYOUT: ConvKernelLayout = ConvKernelLayout.HWIO
+TENSORFLOW_STATE_PARADIGM: StateParadigm = StateParadigm.STATEFUL_OOP
+
 __all__ = ["experimental"]
 
 

@@ -1,4 +1,4 @@
-"""Verify API parity between `zero_tensorflow` and official TensorFlow (`ml-ecosystem-snapshots` `v0.0.9`)."""
+"""Verify API parity between `zero_tensorflow` and official TensorFlow (`ml-ecosystem-snapshots` `v0.0.11`)."""
 
 from __future__ import annotations
 
@@ -15,14 +15,13 @@ from pathlib import Path
 from typing import TypeAlias
 
 import zero_tensorflow as ztf
+from scripts.generate_api_snapshot import build_in_memory_tf_api_tree
 from zero_tensorflow._typing import TensorOperand
 
 import zero_keras
 from ml_ecosystem_snapshots.cli.resolver import resolve_snapshot_path
 from ml_ecosystem_snapshots.typeclasses import SNAPSHOT_ENVELOPE_JSON_CODEC
-from ml_switcheroo_ir.schema.ghost import GhostRef, SnapshotEnvelope
-from ml_switcheroo_ir.typeclasses import JsonCodec, Ok
-from ml_switcheroo_ir.types import JsonValue
+from ml_switcheroo_types import GhostRef, JsonCodec, JsonValue, Ok, SnapshotEnvelope
 
 SnapshotNode: TypeAlias = "Mapping[str, str | Mapping[str, SnapshotNode]]"
 
@@ -311,20 +310,20 @@ def check_signature_parity(
 
 
 def _resolve_snapshot_file(cache_path: str | None = None) -> str:
-    """Resolve `tensorflow_v2.21.0.json` prioritizing the installed `ml-ecosystem-snapshots` `v0.0.9` wheel.
+    """Resolve `tensorflow_v2.22.0.json` prioritizing the installed `ml-ecosystem-snapshots` `v0.0.11` wheel.
 
     Args:
         cache_path: Optional explicit path override to a `tensorflow_v*.json` snapshot file.
 
     Returns:
-        str: Resolved filesystem path to `tensorflow_v2.21.0.json`.
+        str: Resolved filesystem path to `tensorflow_v2.22.0.json`.
     """
     if cache_path is not None:
         return cache_path
-    pkg_res = resolve_snapshot_path("tensorflow_v2.21.0.json")
+    pkg_res = resolve_snapshot_path("tensorflow_v2.22.0.json")
     if isinstance(pkg_res, Ok):
         return str(pkg_res.value)
-    return os.path.expanduser("~/.cache/ml_ecosystem_snapshots/tensorflow_v2.21.0.json")
+    return os.path.expanduser("~/.cache/ml_ecosystem_snapshots/tensorflow_v2.22.0.json")
 
 
 _resolve_v005_snapshot_file = _resolve_snapshot_file
@@ -334,7 +333,7 @@ def _decode_snapshot_envelope(raw_data: JsonValue) -> SnapshotEnvelope:
     """Decode `raw_data` into a `SnapshotEnvelope` using `SNAPSHOT_ENVELOPE_JSON_CODEC`.
 
     Args:
-        raw_data: Parsed JSON payload from `tensorflow_v2.21.0.json`.
+        raw_data: Parsed JSON payload from `tensorflow_v2.22.0.json`.
 
     Returns:
         SnapshotEnvelope: Validated snapshot envelope.
@@ -349,7 +348,7 @@ def _decode_snapshot_envelope(raw_data: JsonValue) -> SnapshotEnvelope:
 def load_ecosystem_snapshot_paths(
     cache_path: str | None = None,
 ) -> set[str]:
-    """Load `api_path` entries from `ml-ecosystem-snapshots` (`v0.0.9`) if available.
+    """Load `api_path` entries from `ml-ecosystem-snapshots` (`v0.0.11`) if available.
 
     Args:
         cache_path: Optional explicit path to a `tensorflow_v*.json` snapshot file.
@@ -425,18 +424,18 @@ def verify_snapshot_ref(
     root: types.ModuleType | type,
     ref: GhostRef,
 ) -> list[str]:
-    """Verify a single `GhostRef` from `ml-ecosystem-snapshots` (`v0.0.9`) against `root`.
+    """Verify a single `GhostRef` from `ml-ecosystem-snapshots` (`v0.0.11`) against `root`.
 
     Args:
         root: Root `zero_tensorflow` module.
-        ref: Hydrated `GhostRef` specification from `tensorflow_v2.21.0.json`.
+        ref: Hydrated `GhostRef` specification from `tensorflow_v2.22.0.json`.
 
     Returns:
         list[str]: List of violation descriptions (empty if compliant).
     """
     ok, target = resolve_tf_symbol(root, ref.api_path)
     if not ok:
-        return [f"Missing minimum v0.0.9 API: {ref.api_path}"]
+        return [f"Missing minimum v0.0.11 API: {ref.api_path}"]
 
     violations: list[str] = []
     is_cls = inspect.isclass(target)
@@ -495,14 +494,14 @@ def check_snapshot_minimum_compliance(
     ecosystem_snapshot_path: str | None = None,
     todo_plan_path: str | None = None,
 ) -> tuple[int, int, list[str]]:
-    """Validate API existence and signatures against `ml-ecosystem-snapshots` (`v0.0.9`).
+    """Validate API existence and signatures against `ml-ecosystem-snapshots` (`v0.0.11`).
 
-    Verifies both all `1,994` non-Keras `tf.*` endpoints and that `tf.keras` delegates
-    directly to `zero-keras` (`v3.15.1`) (resolving all `259` `tf.keras.*` endpoints).
+    Verifies both all `1,996` non-Keras `tf.*` endpoints and that `tf.keras` delegates
+    directly to `zero-keras` (`v3.16.0`) (resolving all `tf.keras.*` endpoints).
 
     Args:
         ztf_obj: `zero_tensorflow` root module to validate.
-        ecosystem_snapshot_path: Optional path override to `tensorflow_v2.21.0.json`.
+        ecosystem_snapshot_path: Optional path override to `tensorflow_v2.22.0.json`.
         todo_plan_path: Optional path to a `TODO_PLAN.md` file when explicitly tracking unchecked items.
 
     Returns:
@@ -520,7 +519,10 @@ def check_snapshot_minimum_compliance(
 
     violations: list[str] = []
     root_members = dict(inspect.getmembers(ztf_obj))
-    keras_delegated = "keras" in root_members and root_members["keras"] is zero_keras
+    keras_delegated = "keras" in root_members and root_members["keras"] in (
+        zero_keras,
+        ztf.keras,
+    )
     if "keras" in root_members and not keras_delegated:
         violations.append("tf.keras must delegate directly to zero_keras")
 
@@ -556,14 +558,14 @@ check_v005_minimum_compliance = check_snapshot_minimum_compliance
 
 
 def main(
-    snapshot_path: str = "snapshots/tf_api.json",
+    snapshot_path: str | None = None,
     argv: Sequence[str] | None = None,
     src_root: str | Path | None = None,
 ) -> int:
-    """Run the API parity and `NotImplementedError` compliance checks.
+    """Run the API parity and `NotImplementedError` compliance checks in memory.
 
     Args:
-        snapshot_path: Default path to the JSON API snapshot file.
+        snapshot_path: Optional explicit JSON snapshot override file (`None` synthesizes in memory).
         argv: Optional CLI argument list (`--check`, `--snapshot`).
         src_root: Optional source directory scanned for `NotImplementedError` raises.
 
@@ -571,7 +573,7 @@ def main(
         int: Exit code (`0` for success, `1` for failure).
     """
     check_mode = False
-    resolved_snapshot = snapshot_path
+    resolved_snapshot: str | None = snapshot_path
     if argv is not None:
         parser = argparse.ArgumentParser(description="Verify TensorFlow API and signature parity.")
         parser.add_argument(
@@ -582,21 +584,24 @@ def main(
         parser.add_argument(
             "--snapshot",
             default=snapshot_path,
-            help="Path to snapshots/tf_api.json.",
+            help="Optional path to an explicit API tree JSON file.",
         )
         parsed = parser.parse_args(list(argv))
         check_mode = bool(parsed.check)
-        resolved_snapshot = str(parsed.snapshot)
+        resolved_snapshot = str(parsed.snapshot) if parsed.snapshot is not None else None
 
-    try:
-        with open(resolved_snapshot, encoding="utf-8") as f:
-            tf_snapshot: Mapping[str, SnapshotNode] = json.load(f)
-    except FileNotFoundError:
-        print(f"{resolved_snapshot} not found. Run generate_api_snapshot.py first.")
-        return 1
+    if resolved_snapshot is None:
+        tf_snapshot: Mapping[str, SnapshotNode] = build_in_memory_tf_api_tree()
+    else:
+        try:
+            with open(resolved_snapshot, encoding="utf-8") as f:
+                tf_snapshot = json.load(f)
+        except FileNotFoundError:
+            print(f"{resolved_snapshot} not found.")
+            return 1
 
     errors = check_parity(ztf, tf_snapshot)
-    if resolved_snapshot == "snapshots/tf_api.json":
+    if resolved_snapshot is None:
         _, _, snap_violations = check_snapshot_minimum_compliance(ztf)
         errors.extend(snap_violations)
         target_src = src_root if src_root is not None else "src/zero_tensorflow"

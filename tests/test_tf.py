@@ -18,9 +18,9 @@ from zero_tensorflow import (
 
 
 def test_version() -> None:
-    """Verify package `__version__` matches implemented TensorFlow version `2.21.0`."""
-    assert __version__ == "2.21.0"
-    assert tf.__version__ == "2.21.0"
+    """Verify package `__version__` matches implemented TensorFlow version `2.22.0`."""
+    assert __version__ == "2.22.0"
+    assert tf.__version__ == "2.22.0"
     assert __version__ == tf.version.VERSION
     assert f"v{__version__}" == tf.version.GIT_VERSION
 

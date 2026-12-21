@@ -202,11 +202,14 @@ def _iter_logical_subgraphs(node: LogicalNode) -> list[LogicalGraph]:
     return out
 
 
-def _canonicalize_traced_tf_graph(graph: LogicalGraph) -> None:
+def _canonicalize_traced_tf_graph(graph: LogicalGraph) -> dict[str, str]:
     """Normalize traced TensorFlow/Keras nodes in `graph` (and subgraphs) to grounded ONNX/TF schemas.
 
     Args:
         graph: Traced `LogicalGraph` to canonicalize in-place.
+
+    Returns:
+        dict[str, str]: Mapping from elided identity `Cast` node IDs to their upstream source SSA IDs.
     """
     for pre_node in builtins.list(graph.nodes.values()):
         if pre_node.op_type in ("Max", "Min", "Maximum", "Minimum") and len(pre_node.inputs) == 1:
@@ -230,7 +233,7 @@ def _canonicalize_traced_tf_graph(graph: LogicalGraph) -> None:
             )
             pre_node.attributes = red_attrs
 
-    _canonicalize_traced_keras_graph(graph)
+    cast_remap = _canonicalize_traced_keras_graph(graph)
     extra_nodes: dict[str, LogicalNode] = {}
     for node in builtins.list(graph.nodes.values()):
         for sub_g in _iter_logical_subgraphs(node):
@@ -310,6 +313,7 @@ def _canonicalize_traced_tf_graph(graph: LogicalGraph) -> None:
             node.attributes = new_attrs
 
     graph.nodes.update(extra_nodes)
+    return cast_remap
 
 
 _INDEX_SECOND_INPUT_OPS: frozenset[str] = frozenset(
@@ -1035,12 +1039,17 @@ class _ConcreteFunction(Generic[_P, _R]):
         state_out_ids = [nid for _, nid in mut_list if nid not in primary_ids]
         traced_graph.outputs = primary_ids + state_out_ids
         proven = _compile_traced_graph(traced_graph)
+        compiled_outs = builtins.list(proven.graph.outputs)
 
         self._logical_graph = traced_graph
         self.graph._logical_graph = traced_graph
         self.proven_graph = proven
         self._arg_input_ids = arg_ids
-        self._primary_output_ids = primary_ids
+        self._primary_output_ids = (
+            compiled_outs[: len(primary_ids)]
+            if len(compiled_outs) >= len(primary_ids)
+            else primary_ids
+        )
         self._captured_vars = captured
         self._mutated_vars = mut_list
         self.inputs = concrete_in
@@ -1652,6 +1661,38 @@ def _node_or_input_shape(graph: LogicalGraph, nid: str) -> tuple[int, ...]:
     return known if known is not None else ()
 
 
+def _ensure_primal_node_ref(
+    g: LogicalGraph,
+    extra_nodes: dict[str, LogicalNode],
+    src_id: str,
+    src_shape: tuple[int, ...],
+    alias_id: str,
+) -> str:
+    """Ensure `src_id` refers to a `LogicalNode` carrying `shape_metadata` for VJP shape lookup.
+
+    Args:
+        g: Primal `LogicalGraph`.
+        extra_nodes: Mutable dictionary of newly emitted helper nodes.
+        src_id: Upstream SSA node or input identifier.
+        src_shape: Concrete integer shape of `src_id`.
+        alias_id: Node identifier used if an `Identity` wrapper must be inserted.
+
+    Returns:
+        str: Node identifier present in `g.nodes` or `extra_nodes`.
+    """
+    if src_id in g.nodes or src_id in extra_nodes:
+        return src_id
+    extra_nodes[alias_id] = LogicalNode(
+        id=alias_id,
+        op_type="Identity",
+        domain="ai.onnx",
+        inputs=[src_id],
+        outputs=[alias_id],
+        shape_metadata=src_shape,
+    )
+    return alias_id
+
+
 def _emit_involution_transpose(
     extra_nodes: dict[str, LogicalNode],
     nid: str,
@@ -1728,15 +1769,115 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
             node.op_type = "Maximum" if node.op_type == "Max" else "Minimum"
             continue
 
-        if node.op_type == "Reshape" and node.inputs:
+        if node.op_type in ("Reshape", "Squeeze", "Unsqueeze", "ExpandDims") and node.inputs:
             in_sh = _node_or_input_shape(g, node.inputs[0])
             out_sh = _node_or_input_shape(g, node.id)
-            node.inputs = [node.inputs[0]]
-            node.attributes = {
-                "shape": builtins.list(out_sh),
-                "orig_in_shape": builtins.list(in_sh),
-            }
+            src_node_id = _ensure_primal_node_ref(
+                g, extra_nodes, node.inputs[0], in_sh, f"{node.id}_resh_in"
+            )
+            node.op_type = "Reshape"
+            node.domain = "ai.onnx"
+            node.inputs = [src_node_id]
+            node.attributes = {}
+            node.shape_metadata = out_sh
             continue
+
+        if node.op_type == "Slice" and len(node.inputs) == 1:
+            sl_in_sh = _node_or_input_shape(g, node.inputs[0])
+            raw_st = node.attributes.get("starts")
+            raw_en = node.attributes.get("ends")
+            raw_ax_s = node.attributes.get("axes")
+            raw_sp = node.attributes.get("steps")
+            if (
+                len(sl_in_sh) >= 1
+                and isinstance(raw_st, (builtins.list, builtins.tuple))
+                and isinstance(raw_en, (builtins.list, builtins.tuple))
+                and isinstance(raw_ax_s, (builtins.list, builtins.tuple))
+                and isinstance(raw_sp, (builtins.list, builtins.tuple))
+                and len(raw_st) == len(raw_en) == len(raw_ax_s) == len(raw_sp) == 1
+                and isinstance(raw_sp[0], int)
+                and raw_sp[0] != 1
+            ):
+                rank_s = len(sl_in_sh)
+                ax_raw = int(raw_ax_s[0]) if isinstance(raw_ax_s[0], int) else 0
+                st_raw = int(raw_st[0]) if isinstance(raw_st[0], int) else 0
+                en_raw = int(raw_en[0]) if isinstance(raw_en[0], int) else 0
+                sp_raw = int(raw_sp[0])
+                norm_sax = ax_raw + rank_s if ax_raw < 0 else ax_raw
+                d_src = sl_in_sh[norm_sax]
+                picked = builtins.list(
+                    builtins.range(*builtins.slice(st_raw, en_raw, sp_raw).indices(d_src))
+                )
+                k_sel = len(picked)
+                need_sl_swap = norm_sax != rank_s - 1
+                sl_perm = builtins.list(builtins.range(rank_s))
+                if need_sl_swap:
+                    sl_perm[norm_sax], sl_perm[rank_s - 1] = sl_perm[rank_s - 1], sl_perm[norm_sax]
+                    sl_src_id, sl_work_sh = _emit_involution_transpose(
+                        extra_nodes, f"{node.id}_sl_intr", node.inputs[0], sl_perm, sl_in_sh
+                    )
+                else:
+                    sl_src_id = _ensure_primal_node_ref(
+                        g, extra_nodes, node.inputs[0], sl_in_sh, f"{node.id}_sl_in"
+                    )
+                    sl_work_sh = sl_in_sh
+                sl_rows = max(1, int(math.prod(sl_work_sh[:-1])))
+                sl_2d_id = f"{node.id}_sl_2d"
+                extra_nodes[sl_2d_id] = LogicalNode(
+                    id=sl_2d_id,
+                    op_type="Reshape",
+                    domain="ai.onnx",
+                    inputs=[sl_src_id],
+                    outputs=[sl_2d_id],
+                    attributes={},
+                    shape_metadata=(sl_rows, d_src),
+                )
+                sel_mat: list[AttributeValue] = [
+                    [1.0 if picked[c_i] == r_i else 0.0 for c_i in builtins.range(k_sel)]
+                    for r_i in builtins.range(d_src)
+                ]
+                sel_cid = f"{node.id}_sl_eye"
+                extra_nodes[sel_cid] = LogicalNode(
+                    id=sel_cid,
+                    op_type="Constant",
+                    domain="ai.onnx",
+                    inputs=[],
+                    outputs=[sel_cid],
+                    attributes={"value": sel_mat},
+                    shape_metadata=(d_src, k_sel),
+                )
+                sl_mm_id = f"{node.id}_sl_mm"
+                extra_nodes[sl_mm_id] = LogicalNode(
+                    id=sl_mm_id,
+                    op_type="MatMul",
+                    domain="ai.onnx",
+                    inputs=[sl_2d_id, sel_cid],
+                    outputs=[sl_mm_id],
+                    shape_metadata=(sl_rows, k_sel),
+                )
+                sl_unflat_sh = (*sl_work_sh[:-1], k_sel)
+                if need_sl_swap:
+                    sl_uf_id = f"{node.id}_sl_uf"
+                    extra_nodes[sl_uf_id] = LogicalNode(
+                        id=sl_uf_id,
+                        op_type="Reshape",
+                        domain="ai.onnx",
+                        inputs=[sl_mm_id],
+                        outputs=[sl_uf_id],
+                        attributes={},
+                        shape_metadata=sl_unflat_sh,
+                    )
+                    node.op_type = "Transpose"
+                    node.domain = "ai.onnx"
+                    node.inputs = [sl_uf_id]
+                    node.attributes = {"perm": [int(p) for p in sl_perm]}
+                else:
+                    node.op_type = "Reshape"
+                    node.domain = "ai.onnx"
+                    node.inputs = [sl_mm_id]
+                    node.attributes = {}
+                    node.shape_metadata = sl_unflat_sh
+                continue
 
         if node.op_type in ("ReduceMean", "ReduceSum") and node.inputs:
             in_sh = _node_or_input_shape(g, node.inputs[0])
@@ -1809,10 +1950,8 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
             node.op_type = "Reshape"
             node.domain = "ai.onnx"
             node.inputs = [cur_id]
-            node.attributes = {
-                "shape": builtins.list(out_sh),
-                "orig_in_shape": builtins.list(keep_sh),
-            }
+            node.attributes = {}
+            node.shape_metadata = out_sh
             continue
 
         if node.op_type == "Concat" and len(node.inputs) >= 1:
@@ -1844,11 +1983,13 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
                 for p_idx, (p_in, p_sh) in enumerate(zip(node.inputs, part_shapes, strict=False)):
                     d_i = p_sh[norm_cax]
                     if need_swap:
-                        src_pid, src_psh = _emit_involution_transpose(
+                        src_pid, _ = _emit_involution_transpose(
                             extra_nodes, f"{node.id}_cat_intr_{p_idx}", p_in, swap_perm, p_sh
                         )
                     else:
-                        src_pid, src_psh = p_in, p_sh
+                        src_pid = _ensure_primal_node_ref(
+                            g, extra_nodes, p_in, p_sh, f"{node.id}_cat_in_{p_idx}"
+                        )
                     p2d_id = f"{node.id}_cat_p2d_{p_idx}"
                     extra_nodes[p2d_id] = LogicalNode(
                         id=p2d_id,
@@ -1856,10 +1997,7 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
                         domain="ai.onnx",
                         inputs=[src_pid],
                         outputs=[p2d_id],
-                        attributes={
-                            "shape": [m_rows, d_i],
-                            "orig_in_shape": builtins.list(src_psh),
-                        },
+                        attributes={},
                         shape_metadata=(m_rows, d_i),
                     )
                     proj_mat: list[AttributeValue] = [
@@ -1909,10 +2047,7 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
                         domain="ai.onnx",
                         inputs=[final_2d],
                         outputs=[unflat_id],
-                        attributes={
-                            "shape": builtins.list(swapped_out),
-                            "orig_in_shape": [m_rows, total_d],
-                        },
+                        attributes={},
                         shape_metadata=swapped_out,
                     )
                     node.op_type = "Transpose"
@@ -1923,10 +2058,8 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
                     node.op_type = "Reshape"
                     node.domain = "ai.onnx"
                     node.inputs = [final_2d]
-                    node.attributes = {
-                        "shape": builtins.list(cat_out_sh),
-                        "orig_in_shape": [m_rows, total_d],
-                    }
+                    node.attributes = {}
+                    node.shape_metadata = cat_out_sh
                 continue
 
         if node.op_type in ("Add", "Sub", "Mul", "Div") and len(node.inputs) == 2:
@@ -1937,18 +2070,9 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
                     src_in = updated_inps[slot_i]
                     in_bsh = _known_shape(g, src_in)
                     if in_bsh is not None and in_bsh != out_bsh:
-                        base_src = src_in
-                        if base_src not in g.nodes:
-                            id_alias = f"{node.id}_bcast_in_{slot_i}"
-                            extra_nodes[id_alias] = LogicalNode(
-                                id=id_alias,
-                                op_type="Identity",
-                                domain="ai.onnx",
-                                inputs=[base_src],
-                                outputs=[id_alias],
-                                shape_metadata=in_bsh,
-                            )
-                            base_src = id_alias
+                        base_src = _ensure_primal_node_ref(
+                            g, extra_nodes, src_in, in_bsh, f"{node.id}_bcast_in_{slot_i}"
+                        )
                         bc_nid = f"{node.id}_bcast_{slot_i}"
                         extra_nodes[bc_nid] = LogicalNode(
                             id=bc_nid,
@@ -1977,18 +2101,18 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
                 m_flat = int(math.prod(a_sh[:-1]))
                 k_dim = a_sh[-1]
                 n_dim = b_sh[1]
+                a_src = _ensure_primal_node_ref(
+                    g, extra_nodes, node.inputs[0], a_sh, f"{node.id}_mm_ain"
+                )
                 a2d_nid = f"{node.id}_mm_a2d"
                 mm2d_nid = f"{node.id}_mm_2d"
                 extra_nodes[a2d_nid] = LogicalNode(
                     id=a2d_nid,
                     op_type="Reshape",
                     domain="ai.onnx",
-                    inputs=[node.inputs[0]],
+                    inputs=[a_src],
                     outputs=[a2d_nid],
-                    attributes={
-                        "shape": [m_flat, k_dim],
-                        "orig_in_shape": builtins.list(a_sh),
-                    },
+                    attributes={},
                     shape_metadata=(m_flat, k_dim),
                 )
                 extra_nodes[mm2d_nid] = LogicalNode(
@@ -2002,10 +2126,8 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
                 node.op_type = "Reshape"
                 node.domain = "ai.onnx"
                 node.inputs = [mm2d_nid]
-                node.attributes = {
-                    "shape": builtins.list(mm_out_sh),
-                    "orig_in_shape": [m_flat, n_dim],
-                }
+                node.attributes = {}
+                node.shape_metadata = mm_out_sh
                 continue
             if (
                 a_sh is not None
@@ -2023,6 +2145,12 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
                 b_exp_sh = (*batch_sh, 1, k_dim, n_dim)
                 prod_sh = (*batch_sh, m_dim, k_dim, n_dim)
                 sum_keep_sh = (*batch_sh, m_dim, 1, n_dim)
+                a_src_b = _ensure_primal_node_ref(
+                    g, extra_nodes, node.inputs[0], a_sh, f"{node.id}_bmm_ain"
+                )
+                b_src_b = _ensure_primal_node_ref(
+                    g, extra_nodes, node.inputs[1], b_sh, f"{node.id}_bmm_bin"
+                )
                 a_exp_id = f"{node.id}_bmm_aexp"
                 b_exp_id = f"{node.id}_bmm_bexp"
                 a_bc_id = f"{node.id}_bmm_abc"
@@ -2033,24 +2161,18 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
                     id=a_exp_id,
                     op_type="Reshape",
                     domain="ai.onnx",
-                    inputs=[node.inputs[0]],
+                    inputs=[a_src_b],
                     outputs=[a_exp_id],
-                    attributes={
-                        "shape": builtins.list(a_exp_sh),
-                        "orig_in_shape": builtins.list(a_sh),
-                    },
+                    attributes={},
                     shape_metadata=a_exp_sh,
                 )
                 extra_nodes[b_exp_id] = LogicalNode(
                     id=b_exp_id,
                     op_type="Reshape",
                     domain="ai.onnx",
-                    inputs=[node.inputs[1]],
+                    inputs=[b_src_b],
                     outputs=[b_exp_id],
-                    attributes={
-                        "shape": builtins.list(b_exp_sh),
-                        "orig_in_shape": builtins.list(b_sh),
-                    },
+                    attributes={},
                     shape_metadata=b_exp_sh,
                 )
                 extra_nodes[a_bc_id] = LogicalNode(
@@ -2091,10 +2213,8 @@ def prepare_tf_graph_for_autodiff(src_graph: LogicalGraph) -> LogicalGraph:
                 node.op_type = "Reshape"
                 node.domain = "ai.onnx"
                 node.inputs = [sum_id]
-                node.attributes = {
-                    "shape": builtins.list(mm_out_sh),
-                    "orig_in_shape": builtins.list(sum_keep_sh),
-                }
+                node.attributes = {}
+                node.shape_metadata = mm_out_sh
                 continue
 
         if node.op_type == "ConvGeneralDilated" and len(node.inputs) >= 2:
@@ -2254,6 +2374,7 @@ def _compute_raw_symbolic_grad(
         {eff_target_id: cotangent_id} if cotangent_id is not None else None
     )
     grad_graph = _symbolic_grad(ad_graph, [wrt_id], eff_target_id, cotangent_id=cot_map)
+    _CUSTOM_GRAD_RECORDS.pop(id(grad_graph), None)
     feeds = dict(_GRAPH_INPUT_FEEDS.get(id(graph), {}))
     _GRAPH_INPUT_FEEDS[id(grad_graph)] = dict(feeds)
     grad_out_id = grad_graph.outputs[0] if grad_graph.outputs else None
@@ -2536,6 +2657,8 @@ class GradientTape:
 
         self._tape = TracerTape()
         self._graph = self._tape.start_tracing("GradientTape")
+        _CUSTOM_GRAD_RECORDS.pop(id(self._graph), None)
+        _GRAPH_INPUT_FEEDS.pop(id(self._graph), None)
         self._constant_cache = _tracer.constant_cache
 
         parent_graph = _TAPE_STACK[-1]._graph if _TAPE_STACK else self._prev_tracer_graph

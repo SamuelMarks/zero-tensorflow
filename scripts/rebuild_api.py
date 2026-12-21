@@ -8,6 +8,8 @@ import json
 from collections.abc import Mapping
 from typing import TypeAlias
 
+from scripts.generate_api_snapshot import build_in_memory_tf_api_tree
+
 SnapshotEntry: TypeAlias = "Mapping[str, str | Mapping[str, SnapshotEntry]]"
 
 _ALIAS_FALLBACKS: dict[str, str] = {
@@ -117,20 +119,23 @@ def _rename_func_source(source_code: str, func_name: str) -> str:
 
 
 def build_api_mappings(
-    snapshot_path: str = "snapshots/tf_api.json",
+    snapshot_path: str | None = None,
     init_path: str = "src/zero_tensorflow/math_ops.py",
 ) -> dict[str, dict[str, str]]:
     """Compute per-module method source mappings from `math` to TensorFlow namespaces.
 
     Args:
-        snapshot_path: Path to `snapshots/tf_api.json`.
+        snapshot_path: Optional explicit JSON snapshot override (`None` synthesizes in memory).
         init_path: Path to `src/zero_tensorflow/math_ops.py`.
 
     Returns:
         dict[str, dict[str, str]]: Mapping of `{module_name: {func_name: source_code}}`.
     """
-    with open(snapshot_path, encoding="utf-8") as f:
-        api: Mapping[str, SnapshotEntry] = json.load(f)
+    if snapshot_path is None:
+        api: Mapping[str, SnapshotEntry] = build_in_memory_tf_api_tree()
+    else:
+        with open(snapshot_path, encoding="utf-8") as f:
+            api = json.load(f)
 
     methods = extract_math_methods(init_path)
     mappings: dict[str, dict[str, str]] = {}
@@ -155,13 +160,13 @@ def build_api_mappings(
 
 
 def main(
-    snapshot_path: str = "snapshots/tf_api.json",
+    snapshot_path: str | None = None,
     init_path: str = "src/zero_tensorflow/math_ops.py",
 ) -> dict[str, int]:
     """Build API mappings and print summary counts per module.
 
     Args:
-        snapshot_path: Path to `snapshots/tf_api.json`.
+        snapshot_path: Optional explicit JSON snapshot override (`None` synthesizes in memory).
         init_path: Path to `src/zero_tensorflow/math_ops.py`.
 
     Returns:

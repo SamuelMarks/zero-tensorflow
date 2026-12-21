@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import zero_tensorflow.dtypes as tf_dtypes
+import zero_tensorflow.types as tf_types
 from zero_tensorflow import debugging
 from zero_tensorflow.dtypes import complex, experimental, saturate_cast
 
 import ml_switcheroo_compiler.core.dtype as dt
 import pytest
+from ml_switcheroo_types import (
+    ConvKernelLayout,
+    SpatialLayout,
+    StateParadigm,
+)
+from ml_switcheroo_types import (
+    DType as Tier0DType,
+)
 
 
 def test_dtypes() -> None:
@@ -71,3 +80,16 @@ def test_dtypes() -> None:
     debugging.assert_equal(sc_i8, [-128, 0, 127])
     cplx = complex(1.0, 2.0)
     assert cplx.numpy() == (1.0 + 2.0j)
+
+    assert tf_dtypes.float32.as_tier0_dtype == Tier0DType.Float32
+    assert tf_dtypes.resource.as_tier0_dtype == Tier0DType.Int64
+    assert tf_dtypes.resolve_dtype_alias("float32") == tf_dtypes.float32
+    assert tf_dtypes.resolve_dtype_alias("bf16") == tf_dtypes.bfloat16
+    assert tf_dtypes.resolve_dtype_alias("torch.int64") == tf_dtypes.int64
+    assert tf_dtypes.resolve_dtype_alias("fp8_e4m3fn") is None
+    assert tf_dtypes.resolve_dtype_alias("not_a_valid_dtype_xyz") is None
+    assert tf_dtypes.as_dtype("f32") == tf_dtypes.float32
+
+    assert tf_types.TENSORFLOW_SPATIAL_LAYOUT == SpatialLayout.NHWC
+    assert tf_types.TENSORFLOW_CONV_KERNEL_LAYOUT == ConvKernelLayout.HWIO
+    assert tf_types.TENSORFLOW_STATE_PARADIGM == StateParadigm.STATEFUL_OOP

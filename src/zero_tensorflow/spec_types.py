@@ -9,7 +9,7 @@ import threading
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import TracebackType
-from typing import Optional, TypeVar
+from typing import Optional, TypeAlias, TypeVar
 
 from zero_tensorflow._typing import ArrayLikeProtocol, GradFnProtocol, TensorOperand
 from zero_tensorflow.core_tensor import (
@@ -25,6 +25,7 @@ from zero_tensorflow.dtypes import DType
 from zero_tensorflow.ragged import RaggedTensor
 from zero_tensorflow.sparse import SparseTensor
 
+from ml_switcheroo_compiler.core.config import EagerMode
 from ml_switcheroo_compiler.core.tensor import Tensor as _CompilerTensor
 from ml_switcheroo_compiler.tracing.state import global_tracing_state as _tracer
 from ml_switcheroo_compiler.transforms.autodiff_rules.common import (
@@ -32,8 +33,24 @@ from ml_switcheroo_compiler.transforms.autodiff_rules.common import (
 )
 from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import _VJP_REGISTRY
 from ml_switcheroo_ir import LogicalGraph, LogicalNode
+from ml_switcheroo_types import (
+    Device as Tier0Device,
+)
+from ml_switcheroo_types import (
+    DeviceType as Tier0DeviceType,
+)
+from ml_switcheroo_types import (
+    Ok,
+    parse_device_spec,
+)
+from ml_switcheroo_types import (
+    TensorShape as Tier0TensorShape,
+)
+from ml_switcheroo_types import (
+    TensorSpec as Tier0TensorSpec,
+)
 from zero_keras import ops as _k_ops
-from zero_keras.contracts import _extract_var_tensor
+from zero_keras.contracts import _collect_layer_hierarchy, _extract_var_tensor
 from zero_keras.layers import Layer as _KerasLayer
 from zero_keras.tensors import KerasTensor
 from zero_keras.tensors import Variable as _KerasVariable
@@ -327,6 +344,18 @@ class TensorShape(builtins.tuple[Optional[int], ...]):
             prod *= int(d) if isinstance(d, int) else 0
         return prod
 
+    def to_tier0_shape(self) -> Tier0TensorShape:
+        """Project this `TensorShape` into a validated Tier-0 `ml_switcheroo_types.TensorShape`.
+
+        Unknown (`None`) dimensions are encoded as `-1` dynamic dimensions in Tier-0 `TensorShape`.
+
+        Returns:
+            Tier0TensorShape: Validated Tier-0 `TensorShape` instance.
+        """
+        if self._unknown_rank:
+            return Tier0TensorShape((-1,))
+        return Tier0TensorShape(tuple(d if isinstance(d, int) else -1 for d in self))
+
 
 class TypeSpec:
     """Specifies a TensorFlow value type."""
@@ -401,6 +430,17 @@ class TensorSpec(TypeSpec):
             type[Tensor]: `Tensor` class.
         """
         return Tensor
+
+    def to_tier0_spec(self) -> Tier0TensorSpec:
+        """Project this `TensorSpec` into a validated Tier-0 `ml_switcheroo_types.TensorSpec`.
+
+        Returns:
+            Tier0TensorSpec: Validated Tier-0 `TensorSpec` combining `shape` and `dtype`.
+        """
+        return Tier0TensorSpec(
+            shape=self.shape.to_tier0_shape(),
+            dtype=self.dtype.as_tier0_dtype,
+        )
 
     def is_compatible_with(
         self,
@@ -1307,7 +1347,11 @@ class DeviceSpec:
         return cls().parse_from_string(spec)
 
     def parse_from_string(self, spec: str) -> DeviceSpec:
-        """Parse a `DeviceSpec` name into its components.
+        """Parse a `DeviceSpec` name into its components, delegating device tokens to Tier-0 `parse_device_spec`.
+
+        Supports TensorFlow multi-segment device paths (`'/job:worker/task:0/device:GPU:1'`),
+        wildcard device ordinals (`'/device:TPU'`), and Tier-0 specs (`'/CPU:0'`, `'/GPU:0'`,
+        `'cpu:0'`, `'cuda:0'`).
 
         Args:
             spec: Device specification string.
@@ -1331,14 +1375,44 @@ class DeviceSpec:
             elif key == "task" and len(tokens) >= 2 and tokens[1].isdigit():
                 self.task = int(tokens[1])
             elif key == "device" and len(tokens) >= 2:
-                self.device_type = tokens[1].upper()
-                if len(tokens) >= 3 and tokens[2].isdigit():
-                    self.device_index = int(tokens[2])
-            elif key in ("cpu", "gpu", "tpu"):
-                self.device_type = key.upper()
-                if len(tokens) >= 2 and tokens[1].isdigit():
-                    self.device_index = int(tokens[1])
+                has_explicit_idx = len(tokens) >= 3 and tokens[2].isdigit()
+                parsed_dev = parse_device_spec(":".join(tokens[1:]))
+                if isinstance(parsed_dev, Ok):
+                    dt_val = parsed_dev.value.device_type
+                    self.device_type = (
+                        "GPU"
+                        if dt_val in (Tier0DeviceType.CUDA, Tier0DeviceType.ROCM)
+                        else dt_val.value.upper()
+                    )
+                    self.device_index = parsed_dev.value.index if has_explicit_idx else None
+                else:
+                    self.device_type = tokens[1].upper()
+                    if has_explicit_idx:
+                        self.device_index = int(tokens[2])
+            else:
+                has_short_idx = len(tokens) >= 2 and tokens[1].isdigit()
+                parsed_short = parse_device_spec(part)
+                if isinstance(parsed_short, Ok):
+                    dt_short = parsed_short.value.device_type
+                    self.device_type = (
+                        "GPU"
+                        if dt_short in (Tier0DeviceType.CUDA, Tier0DeviceType.ROCM)
+                        else dt_short.value.upper()
+                    )
+                    self.device_index = parsed_short.value.index if has_short_idx else None
         return self
+
+    def to_tier0_device(self) -> Tier0Device:
+        """Convert this `DeviceSpec` into a canonical Tier-0 `ml_switcheroo_types.Device`.
+
+        Returns:
+            Tier0Device: Validated Tier-0 `Device` descriptor.
+        """
+        dev_str = f"{self.device_type or 'CPU'}:{self.device_index if self.device_index is not None else 0}"
+        parsed = parse_device_spec(dev_str)
+        if isinstance(parsed, Ok):
+            return parsed.value
+        return Tier0Device(device_type=Tier0DeviceType.CPU, index=0)
 
     def to_string(self) -> str:
         """Return the canonical string representation of this `DeviceSpec`.
@@ -1539,6 +1613,7 @@ class _ModuleMeta(type):
         try:
             res = super().__call__(*args, **kwargs)
             if isinstance(res, Module):
+                res._sync_state()
                 visited: set[int] = set()
                 for arg_item in args:
                     res._scan_tracked_entry(arg_item, visited)
@@ -1551,16 +1626,94 @@ class _ModuleMeta(type):
         return res if isinstance(res, Module) else Module()
 
 
-_KERAS_WEIGHT_VAR_CACHE: weakref.WeakValueDictionary[int, Variable] = weakref.WeakValueDictionary()
+_KerasWeightRef: TypeAlias = "weakref.ReferenceType[_CompilerTensor | KerasTensor | _KerasVariable]"
+_KERAS_WEIGHT_VAR_CACHE: dict[int, builtins.tuple[_KerasWeightRef, Variable]] = {}
+
+
+def _ensure_keras_weight_tensor(
+    weight_obj: _CompilerTensor | KerasTensor | _KerasVariable,
+) -> _CompilerTensor:
+    """Materialize and cache the backing `_CompilerTensor` on a `zero_keras` weight object.
+
+    Args:
+        weight_obj: `_CompilerTensor`, `KerasTensor`, or `_KerasVariable` weight entry.
+
+    Returns:
+        _CompilerTensor: Backing compiler `Tensor` stored in-place on `weight_obj`.
+    """
+    if isinstance(weight_obj, _CompilerTensor):
+        return weight_obj
+    if isinstance(weight_obj, _KerasVariable):
+        if isinstance(weight_obj._value, _CompilerTensor):
+            return weight_obj._value
+        prev_tr = _tracer.is_tracing
+        _tracer.is_tracing = False
+        try:
+            with EagerMode():
+                ct = _extract_var_tensor(weight_obj)
+        finally:
+            _tracer.is_tracing = prev_tr
+        weight_obj._value = ct
+        return ct
+    if isinstance(weight_obj.data, _CompilerTensor):
+        return weight_obj.data
+    prev_tr_kt = _tracer.is_tracing
+    _tracer.is_tracing = False
+    try:
+        with EagerMode():
+            ct_kt = _extract_var_tensor(weight_obj)
+    finally:
+        _tracer.is_tracing = prev_tr_kt
+    weight_obj.data = ct_kt
+    return ct_kt
+
+
+class _KerasWeightSyncHook:
+    """Eager weight-rebind callback keeping a hybrid `KerasLayer` synchronized with its `Variable` wrapper."""
+
+    def __init__(self, owner: Module, layer: _KerasLayer, wrapper: Variable) -> None:
+        """Initialize `_KerasWeightSyncHook`.
+
+        Args:
+            owner: Owning `Module` caching `wrapper`.
+            layer: Hybrid `zero_keras.layers.Layer` owning the underlying weight slot.
+            wrapper: Zero-copy `Variable` wrapper around the weight tensor.
+        """
+        self._owner = owner
+        self._layer = layer
+        self._wrapper = wrapper
+
+    def __call__(self, old_ct: _CompilerTensor, new_ct: _CompilerTensor) -> None:
+        """Replace `old_ct` with `new_ct` across `self._layer` and its sublayer hierarchy.
+
+        Args:
+            old_ct: Previous compiler `Tensor` backing the weight slot.
+            new_ct: Updated compiler `Tensor` assigned to `self._wrapper`.
+        """
+        old_id = id(old_ct)
+        for sub in _collect_layer_hierarchy(self._layer):
+            for w_entry in builtins.list(sub._weights):
+                if isinstance(w_entry, _KerasVariable) and id(w_entry._value) == old_id:
+                    w_entry._value = new_ct
+                elif isinstance(w_entry, KerasTensor) and id(w_entry.data) == old_id:
+                    w_entry.data = new_ct
+                elif id(w_entry) == old_id:
+                    sub._replace_own_weight(w_entry, new_ct)
+                    new_id = id(new_ct)
+                    new_ref: _KerasWeightRef = weakref.ref(new_ct)
+                    self._owner._keras_var_cache[new_id] = (new_ref, self._wrapper)
+                    _KERAS_WEIGHT_VAR_CACHE[new_id] = (new_ref, self._wrapper)
 
 
 class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
-    """Base neural network module class for tracking variables, submodules, and hybrid Keras layers."""
+    """Base neural network module class for tracking variables, buffers, submodules, and hybrid Keras layers."""
 
     _direct_variables: list[Variable]
+    _direct_tensor_buffers: list[Tensor]
     _direct_submodules: list[Module]
     _direct_keras_layers: list[_KerasLayer]
-    _keras_var_cache: dict[int, Variable]
+    _keras_var_cache: dict[int, builtins.tuple[_KerasWeightRef, Variable]]
+    _tracked_attrs: dict[str, TensorOperand | Module | _KerasLayer]
 
     def __new__(
         cls,
@@ -1579,9 +1732,11 @@ class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
         del args, kwargs
         instance = super().__new__(cls)
         instance._direct_variables = []
+        instance._direct_tensor_buffers = []
         instance._direct_submodules = []
         instance._direct_keras_layers = []
         instance._keras_var_cache = {}
+        instance._tracked_attrs = {}
         if len(_ACTIVE_MODULE_STACK) < _MODULE_CALL_DEPTH:
             if _ACTIVE_MODULE_STACK and isinstance(_ACTIVE_MODULE_STACK[-1], Module):
                 _ACTIVE_MODULE_STACK[-1]._direct_submodules.append(instance)
@@ -1616,12 +1771,15 @@ class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
         self,
         entry: TensorOperand | Module | _KerasLayer,
         visited_containers: set[int],
+        *,
+        record_tensors: builtins.bool = False,
     ) -> None:
-        """Recursively register `Module`, `Variable`, and hybrid `KerasLayer` objects inside `entry`.
+        """Recursively register `Module`, `Variable`, `Tensor` buffer, and hybrid `KerasLayer` objects.
 
         Args:
             entry: Candidate attribute or constructor argument value.
             visited_containers: Set of container object IDs already traversed.
+            record_tensors: Whether non-`Variable` `Tensor` leaves should be recorded in `_direct_tensor_buffers`.
         """
         if entry is self:
             return
@@ -1633,7 +1791,18 @@ class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
             if all(existing is not entry for existing in self._direct_variables):
                 self._direct_variables.append(entry)
             return
+        if isinstance(entry, Tensor):
+            if (
+                record_tensors
+                and entry._tensor is not None
+                and all(existing is not entry for existing in self._direct_tensor_buffers)
+            ):
+                self._direct_tensor_buffers.append(entry)
+            return
         if isinstance(entry, _KerasLayer):
+            for sub_kl in _collect_layer_hierarchy(entry):
+                for w_item in sub_kl._weights:
+                    _ensure_keras_weight_tensor(w_item)
             if all(existing is not entry for existing in self._direct_keras_layers):
                 self._direct_keras_layers.append(entry)
             return
@@ -1643,7 +1812,7 @@ class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
                 return
             visited_containers.add(cid)
             for item in entry:
-                self._scan_tracked_entry(item, visited_containers)
+                self._scan_tracked_entry(item, visited_containers, record_tensors=record_tensors)
             return
         if isinstance(entry, Mapping):
             cid_m = id(entry)
@@ -1651,17 +1820,22 @@ class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
                 return
             visited_containers.add(cid_m)
             for val in entry.values():
-                self._scan_tracked_entry(val, visited_containers)
+                self._scan_tracked_entry(val, visited_containers, record_tensors=record_tensors)
 
     def _sync_state(self) -> None:
-        """Synchronize tracked submodules, variables, and hybrid Keras layers assigned on `self`."""
+        """Synchronize tracked submodules, variables, non-`Variable` `Tensor` buffers, and Keras layers."""
         red = super().__reduce_ex__(4)
         raw_state = red[2] if isinstance(red, builtins.tuple) and len(red) > 2 else None
-        state_map: Mapping[str, TensorOperand] = raw_state if isinstance(raw_state, Mapping) else {}
+        state_map: Mapping[str, TensorOperand | Module | _KerasLayer] = (
+            raw_state if isinstance(raw_state, Mapping) else {}
+        )
+        self._direct_tensor_buffers = []
+        self._tracked_attrs = {}
         visited: set[int] = set()
         for key, val in state_map.items():
             if not key.startswith("_") and key != "name":
-                self._scan_tracked_entry(val, visited)
+                self._tracked_attrs[key] = val
+                self._scan_tracked_entry(val, visited, record_tensors=True)
 
     def _collect_keras_layer_variables(self, layer: _KerasLayer) -> list[Variable]:
         """Wrap and cache weights of a hybrid `zero_keras.layers.Layer` as `Variable`s.
@@ -1679,35 +1853,44 @@ class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
             (b, False) for b in layer.non_trainable_weights
         ]
         for weight_obj, is_train in pairs:
-            ct: _CompilerTensor = (
-                weight_obj
-                if isinstance(weight_obj, _CompilerTensor)
-                else _extract_var_tensor(weight_obj)
-            )
+            ct = _ensure_keras_weight_tensor(weight_obj)
             wid = id(weight_obj)
-            cached = (
-                self._keras_var_cache[wid]
-                if wid in self._keras_var_cache
-                else _KERAS_WEIGHT_VAR_CACHE.get(wid)
+            local_hit = self._keras_var_cache.get(wid)
+            global_hit = _KERAS_WEIGHT_VAR_CACHE.get(wid)
+            cached: Variable | None = (
+                local_hit[1]
+                if local_hit is not None and local_hit[0]() is weight_obj
+                else (
+                    global_hit[1]
+                    if global_hit is not None and global_hit[0]() is weight_obj
+                    else None
+                )
             )
+            w_ref: _KerasWeightRef = weakref.ref(weight_obj)
             if cached is None:
                 saved_stack = builtins.list(_ACTIVE_MODULE_STACK)
                 _ACTIVE_MODULE_STACK.clear()
+                prev_tr = _tracer.is_tracing
+                _tracer.is_tracing = False
                 try:
-                    wrapper = Variable(
-                        0.0,
-                        trainable=is_train,
-                        name=f"{layer.name}/weight_{len(self._keras_var_cache)}",
-                    )
+                    with EagerMode():
+                        wrapper = Variable(
+                            0.0,
+                            trainable=is_train,
+                            name=f"{layer.name}/weight_{len(self._keras_var_cache)}",
+                        )
                 finally:
+                    _tracer.is_tracing = prev_tr
                     _ACTIVE_MODULE_STACK.extend(saved_stack)
                 wrapper._rebind_tensor(ct)
-                self._keras_var_cache[wid] = wrapper
-                _KERAS_WEIGHT_VAR_CACHE[wid] = wrapper
+                wrapper._on_eager_rebind = _KerasWeightSyncHook(self, layer, wrapper)
+                self._keras_var_cache[wid] = (w_ref, wrapper)
+                _KERAS_WEIGHT_VAR_CACHE[wid] = (w_ref, wrapper)
             else:
                 wrapper = cached
                 wrapper._rebind_tensor(ct)
-                self._keras_var_cache[wid] = wrapper
+                wrapper._on_eager_rebind = _KerasWeightSyncHook(self, layer, wrapper)
+                self._keras_var_cache[wid] = (w_ref, wrapper)
             out.append(wrapper)
         return out
 
@@ -1808,6 +1991,50 @@ class Module(_ModuleTrackerProtocol, metaclass=_ModuleMeta):
             tuple[Variable, ...]: Non-trainable variables.
         """
         return builtins.tuple(v for v in self.variables if not v.trainable)
+
+    def _collect_tensor_buffers_dedup(
+        self,
+        visited_mods: set[int],
+        seen_bufs: set[int],
+        excluded_ct_ids: set[int],
+        acc: list[Tensor],
+    ) -> None:
+        """Collect all owned and descendant non-`Variable` `Tensor` buffers in pre-order.
+
+        Args:
+            visited_mods: Set of visited `Module` object IDs.
+            seen_bufs: Set of collected `Tensor` object IDs.
+            excluded_ct_ids: Set of backing `_CompilerTensor` IDs already owned by `Variable`s.
+            acc: Output accumulator of unique non-`Variable` `Tensor` buffers.
+        """
+        mid = id(self)
+        if mid in visited_mods:
+            return
+        visited_mods.add(mid)
+        self._sync_state()
+        for tb in self._direct_tensor_buffers:
+            tbid = id(tb)
+            if (
+                tbid not in seen_bufs
+                and tb._tensor is not None
+                and id(tb._tensor) not in excluded_ct_ids
+            ):
+                seen_bufs.add(tbid)
+                acc.append(tb)
+        for sub in self._direct_submodules:
+            sub._collect_tensor_buffers_dedup(visited_mods, seen_bufs, excluded_ct_ids, acc)
+
+    @property
+    def _tensor_buffers(self) -> builtins.tuple[Tensor, ...]:
+        """Return deduplicated non-`Variable` `Tensor` buffer attributes across this module hierarchy.
+
+        Returns:
+            tuple[Tensor, ...]: Owned non-`Variable` `Tensor` buffers in pre-order.
+        """
+        var_ct_ids: set[int] = {id(v._tensor) for v in self.variables if v._tensor is not None}
+        found: list[Tensor] = []
+        self._collect_tensor_buffers_dedup(set(), set(), var_ct_ids, found)
+        return builtins.tuple(found)
 
     @property
     def submodules(self) -> builtins.tuple[Module, ...]:

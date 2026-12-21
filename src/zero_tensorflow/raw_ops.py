@@ -3022,7 +3022,12 @@ class raw_ops:
         low_priority_max_enqueued_batches: Tensor | TensorOperand = None,
         mixed_priority_policy: Tensor | TensorOperand = None,
         batch_padding_policy: Tensor | TensorOperand = None,
-        enable_large_batch_splitting: Tensor | TensorOperand = None,
+        enable_large_batch_splitting: Tensor | TensorOperand = False,
+        enable_priority_aware_batch_scheduler: Tensor | TensorOperand = False,
+        enable_priority_aware_batch_scheduler_resplit: Tensor | TensorOperand = False,
+        per_criticality_batch_timeout_micros: Tensor | TensorOperand = None,
+        enable_batching_task_lazy_cancellation: Tensor | TensorOperand = False,
+        num_warmup_batch_threads: Tensor | TensorOperand = 0,
         name: Tensor | TensorOperand = None,
         *args: Tensor | TensorOperand,
         **kwargs: Tensor | TensorOperand,
@@ -3049,6 +3054,11 @@ class raw_ops:
             mixed_priority_policy: Operation parameter `mixed_priority_policy`.
             batch_padding_policy: Operation parameter `batch_padding_policy`.
             enable_large_batch_splitting: Operation parameter `enable_large_batch_splitting`.
+            enable_priority_aware_batch_scheduler: Operation parameter `enable_priority_aware_batch_scheduler`.
+            enable_priority_aware_batch_scheduler_resplit: Operation parameter `enable_priority_aware_batch_scheduler_resplit`.
+            per_criticality_batch_timeout_micros: Operation parameter `per_criticality_batch_timeout_micros`.
+            enable_batching_task_lazy_cancellation: Operation parameter `enable_batching_task_lazy_cancellation`.
+            num_warmup_batch_threads: Operation parameter `num_warmup_batch_threads`.
             name: Operation parameter `name`.
             *args: Additional positional operation arguments.
             **kwargs: Additional keyword operation arguments.
@@ -3076,6 +3086,11 @@ class raw_ops:
             mixed_priority_policy,
             batch_padding_policy,
             enable_large_batch_splitting,
+            enable_priority_aware_batch_scheduler,
+            enable_priority_aware_batch_scheduler_resplit,
+            per_criticality_batch_timeout_micros,
+            enable_batching_task_lazy_cancellation,
+            num_warmup_batch_threads,
             name,
             args,
             kwargs,
@@ -46302,6 +46317,157 @@ class raw_ops:
             table_name,
             clip_weight_min,
             clip_weight_max,
+            num_sparsecores_per_device,
+            name,
+            args,
+            kwargs,
+        )
+        return None
+
+    @staticmethod
+    def XlaSparseDenseMatmulPositionalWeightedGradWithAdagradAndCsrInput(
+        row_pointers: Tensor | TensorOperand = None,
+        sorted_sample_ids: Tensor | TensorOperand = None,
+        sorted_token_ids: Tensor | TensorOperand = None,
+        sorted_pos_ids: Tensor | TensorOperand = None,
+        activation_gradients: Tensor | TensorOperand = None,
+        preserved_received_unique_vectors: Tensor | TensorOperand = None,
+        preserved_weights: Tensor | TensorOperand = None,
+        embedding_table: Tensor | TensorOperand = None,
+        embedding_table_accumulator: Tensor | TensorOperand = None,
+        embedding_table_learning_rate: Tensor | TensorOperand = None,
+        weights: Tensor | TensorOperand = None,
+        hyperparameters: Tensor | TensorOperand = None,
+        num_weights: Tensor | TensorOperand = None,
+        custom_computation: Tensor | TensorOperand = None,
+        quantization_config_low: Tensor | TensorOperand = None,
+        quantization_config_high: Tensor | TensorOperand = None,
+        quantization_config_num_buckets: Tensor | TensorOperand = None,
+        table_name: Tensor | TensorOperand = None,
+        clip_weight_min: Tensor | TensorOperand = None,
+        clip_weight_max: Tensor | TensorOperand = None,
+        num_sparsecores_per_device: Tensor | TensorOperand = -1,
+        name: Tensor | TensorOperand = None,
+        *args: Tensor | TensorOperand,
+        **kwargs: Tensor | TensorOperand,
+    ) -> None:
+        """Execute `raw_ops.XlaSparseDenseMatmulPositionalWeightedGradWithAdagradAndCsrInput` operation.
+
+        Args:
+            row_pointers: Operation parameter `row_pointers`.
+            sorted_sample_ids: Operation parameter `sorted_sample_ids`.
+            sorted_token_ids: Operation parameter `sorted_token_ids`.
+            sorted_pos_ids: Operation parameter `sorted_pos_ids`.
+            activation_gradients: Operation parameter `activation_gradients`.
+            preserved_received_unique_vectors: Operation parameter `preserved_received_unique_vectors`.
+            preserved_weights: Operation parameter `preserved_weights`.
+            embedding_table: Operation parameter `embedding_table`.
+            embedding_table_accumulator: Operation parameter `embedding_table_accumulator`.
+            embedding_table_learning_rate: Operation parameter `embedding_table_learning_rate`.
+            weights: Operation parameter `weights`.
+            hyperparameters: Operation parameter `hyperparameters`.
+            num_weights: Operation parameter `num_weights`.
+            custom_computation: Operation parameter `custom_computation`.
+            quantization_config_low: Operation parameter `quantization_config_low`.
+            quantization_config_high: Operation parameter `quantization_config_high`.
+            quantization_config_num_buckets: Operation parameter `quantization_config_num_buckets`.
+            table_name: Operation parameter `table_name`.
+            clip_weight_min: Operation parameter `clip_weight_min`.
+            clip_weight_max: Operation parameter `clip_weight_max`.
+            num_sparsecores_per_device: Operation parameter `num_sparsecores_per_device`.
+            name: Operation parameter `name`.
+            *args: Additional positional operation arguments.
+            **kwargs: Additional keyword operation arguments.
+
+        Returns:
+            Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Operation result.
+        """
+        del (
+            row_pointers,
+            sorted_sample_ids,
+            sorted_token_ids,
+            sorted_pos_ids,
+            activation_gradients,
+            preserved_received_unique_vectors,
+            preserved_weights,
+            embedding_table,
+            embedding_table_accumulator,
+            embedding_table_learning_rate,
+            weights,
+            hyperparameters,
+            num_weights,
+            custom_computation,
+            quantization_config_low,
+            quantization_config_high,
+            quantization_config_num_buckets,
+            table_name,
+            clip_weight_min,
+            clip_weight_max,
+            num_sparsecores_per_device,
+            name,
+            args,
+            kwargs,
+        )
+        return None
+
+    @staticmethod
+    def XlaSparseDenseMatmulPositionalWeightedWithCsrInput(
+        row_pointers: Tensor | TensorOperand = None,
+        sorted_sample_ids: Tensor | TensorOperand = None,
+        sorted_token_ids: Tensor | TensorOperand = None,
+        sorted_pos_ids: Tensor | TensorOperand = None,
+        embedding_table: Tensor | TensorOperand = None,
+        weights: Tensor | TensorOperand = None,
+        input_size: Tensor | TensorOperand = None,
+        num_weights: Tensor | TensorOperand = None,
+        num_logical_devices: Tensor | TensorOperand = None,
+        quantization_config_low: Tensor | TensorOperand = None,
+        quantization_config_high: Tensor | TensorOperand = None,
+        quantization_config_num_buckets: Tensor | TensorOperand = None,
+        table_name: Tensor | TensorOperand = None,
+        num_sparsecores_per_device: Tensor | TensorOperand = -1,
+        name: Tensor | TensorOperand = None,
+        *args: Tensor | TensorOperand,
+        **kwargs: Tensor | TensorOperand,
+    ) -> None:
+        """Execute `raw_ops.XlaSparseDenseMatmulPositionalWeightedWithCsrInput` operation.
+
+        Args:
+            row_pointers: Operation parameter `row_pointers`.
+            sorted_sample_ids: Operation parameter `sorted_sample_ids`.
+            sorted_token_ids: Operation parameter `sorted_token_ids`.
+            sorted_pos_ids: Operation parameter `sorted_pos_ids`.
+            embedding_table: Operation parameter `embedding_table`.
+            weights: Operation parameter `weights`.
+            input_size: Operation parameter `input_size`.
+            num_weights: Operation parameter `num_weights`.
+            num_logical_devices: Operation parameter `num_logical_devices`.
+            quantization_config_low: Operation parameter `quantization_config_low`.
+            quantization_config_high: Operation parameter `quantization_config_high`.
+            quantization_config_num_buckets: Operation parameter `quantization_config_num_buckets`.
+            table_name: Operation parameter `table_name`.
+            num_sparsecores_per_device: Operation parameter `num_sparsecores_per_device`.
+            name: Operation parameter `name`.
+            *args: Additional positional operation arguments.
+            **kwargs: Additional keyword operation arguments.
+
+        Returns:
+            Tensor | Sequence[Tensor | TensorOperand] | TensorOperand: Operation result.
+        """
+        del (
+            row_pointers,
+            sorted_sample_ids,
+            sorted_token_ids,
+            sorted_pos_ids,
+            embedding_table,
+            weights,
+            input_size,
+            num_weights,
+            num_logical_devices,
+            quantization_config_low,
+            quantization_config_high,
+            quantization_config_num_buckets,
+            table_name,
             num_sparsecores_per_device,
             name,
             args,

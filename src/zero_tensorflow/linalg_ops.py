@@ -3080,14 +3080,18 @@ class linalg:
         del a_is_sparse, b_is_sparse, name
         ta = _to_tensor(a)
         tb = _to_tensor(b)
-        if adjoint_a:
-            ta = _to_tensor(as_operand(_msc_ops.adjoint(ta)))
-        elif transpose_a:
-            ta = _to_tensor(as_operand(_msc_ops.matrix_transpose(ta)))
-        if adjoint_b:
-            tb = _to_tensor(as_operand(_msc_ops.adjoint(tb)))
-        elif transpose_b:
-            tb = _to_tensor(as_operand(_msc_ops.matrix_transpose(tb)))
+        if (transpose_a or adjoint_a) and len(ta.shape) >= 2:
+            rk_a = len(ta.shape)
+            perm_a = (*builtins.range(rk_a - 2), rk_a - 1, rk_a - 2)
+            ta = _to_tensor(_ops.transpose(ta, perm_a))
+            if adjoint_a:
+                ta = _to_tensor(_ops.conj(ta))
+        if (transpose_b or adjoint_b) and len(tb.shape) >= 2:
+            rk_b = len(tb.shape)
+            perm_b = (*builtins.range(rk_b - 2), rk_b - 1, rk_b - 2)
+            tb = _to_tensor(_ops.transpose(tb, perm_b))
+            if adjoint_b:
+                tb = _to_tensor(_ops.conj(tb))
         res = _ops.matmul(ta, tb)
         if output_type is not None:
             res = _ops.cast(res, to_dtype(output_type).value)

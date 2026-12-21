@@ -550,7 +550,7 @@ def test_cli_scripts_docstrings_function_coverage_and_lint_typing(tmp_path: Path
     )
     assert len(check_api_parity.find_not_implemented_errors(not_impl_src)) == 2
     assert check_api_parity.main(snapshot_path=str(snap_out), src_root=not_impl_src) == 1
-    assert check_api_parity.main(snapshot_path="snapshots/tf_api.json", src_root=not_impl_src) == 1
+    assert check_api_parity.main(snapshot_path=None, src_root=not_impl_src) == 1
 
     from unittest.mock import patch
 
@@ -564,12 +564,12 @@ def test_cli_scripts_docstrings_function_coverage_and_lint_typing(tmp_path: Path
             CodecError(path=(), expected="file", actual_description="none", message="missing")
         ),
     ):
-        assert "tensorflow_v2.21.0.json" in check_api_parity._resolve_snapshot_file(None)
+        assert "tensorflow_v2.22.0.json" in check_api_parity._resolve_snapshot_file(None)
 
     fallback_env = check_api_parity._decode_snapshot_envelope(
-        {"framework": "tensorflow", "version": "2.21.0", "categories": {}}
+        {"framework": "tensorflow", "version": "2.22.0", "categories": {}}
     )
-    assert fallback_env.version == "2.21.0"
+    assert fallback_env.version == "2.22.0"
     with pytest.raises(ValueError, match="Invalid snapshot envelope"):
         check_api_parity._decode_snapshot_envelope("not_a_mapping")
 
@@ -592,7 +592,7 @@ def test_cli_scripts_docstrings_function_coverage_and_lint_typing(tmp_path: Path
 
     bad_eco_snap = tmp_path / "bad_eco.json"
     bad_eco_snap.write_text(
-        '{"framework": "tensorflow", "version": "2.21.0", "categories": {"core": ['
+        '{"framework": "tensorflow", "version": "2.22.0", "categories": {"core": ['
         '{"name": "bad_k", "api_path": "tf.keras.nonexistent_xyz", "kind": "function"},'
         '{"name": "bad_tf", "api_path": "tf.nonexistent_xyz", "kind": "function"}'
         "]}}",
@@ -602,6 +602,12 @@ def test_cli_scripts_docstrings_function_coverage_and_lint_typing(tmp_path: Path
         ecosystem_snapshot_path=str(bad_eco_snap)
     )
     assert len(bad_eco_errs) == 2
+    td_out = tf.keras.layers.TernaryDense(3)(tf.Tensor([[1.0, 2.0]]))
+    assert td_out.shape == (1, 3)
+    mosaic_layer = tf.keras.layers.Mosaic()
+    assert mosaic_layer is not None
+    assert tf.raw_ops.XlaSparseDenseMatmulPositionalWeightedGradWithAdagradAndCsrInput() is None
+    assert tf.raw_ops.XlaSparseDenseMatmulPositionalWeightedWithCsrInput() is None
     todo_tmp = tmp_path / "TODO_TMP.md"
     todo_tmp.write_text("- [x] `tf.done`\n- [ ] `tf.abs`\n", encoding="utf-8")
     assert check_api_parity.parse_todo_unchecked(str(todo_tmp)) == {"tf.abs"}

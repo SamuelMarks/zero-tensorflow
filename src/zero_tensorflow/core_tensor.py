@@ -6,6 +6,7 @@ import builtins
 import math
 import uuid
 from collections.abc import Callable, Iterator, Sequence
+from types import EllipsisType
 from typing import TypeAlias, TypeGuard, TypeVar
 
 import zero_tensorflow.dtypes as _dtypes
@@ -31,6 +32,10 @@ import ml_switcheroo_compiler.ops.shape.indexing as _msc_indexing
 import ml_switcheroo_compiler.ops.shape.scatter as _msc_scatter
 from ml_switcheroo_compiler.backends.eager_registry import BackendArg
 from ml_switcheroo_compiler.backends.numpy.generator import NumpyGenerator
+from ml_switcheroo_compiler.backends.protocols import (
+    EagerBackendAdapter,
+    StaticEagerBackendAdapter,
+)
 from ml_switcheroo_compiler.core.config import config as _compiler_config
 from ml_switcheroo_compiler.core.dtype import DType as _MscDType
 from ml_switcheroo_compiler.core.shape import OpValue
@@ -57,7 +62,7 @@ from zero_keras.tensors import Variable as KerasVariable  # isort: skip
 
 _EqT = TypeVar("_EqT")
 _SliceItem: TypeAlias = (
-    "int | slice[int | None, int | None, int | None] | None | builtins.ellipsis | Tensor"
+    "int | slice[int | None, int | None, int | None] | None | EllipsisType | Tensor"
 )
 _SliceSpec: TypeAlias = "_SliceItem | builtins.tuple[_SliceItem, ...]"
 
@@ -70,22 +75,6 @@ _ACTIVE_FUNCTION_CAPTURES: list[
         dict[int, builtins.tuple[Variable, str]],
     ]
 ] = []
-
-_ONNX_CODE_TO_DTYPE: dict[int, str] = {
-    1: "float32",
-    2: "uint8",
-    3: "int8",
-    4: "uint16",
-    5: "int16",
-    6: "int32",
-    7: "int64",
-    9: "bool",
-    10: "float16",
-    11: "float64",
-    12: "uint32",
-    13: "uint64",
-    16: "bfloat16",
-}
 
 _EVAL_OP_ALIASES: dict[str, str] = {
     "GatherND": "GatherNd",
@@ -100,12 +89,41 @@ _BINARY_MINMAX_ALIASES: dict[str, str] = {
 }
 
 
+def _build_tf_graph_eval_adapter() -> EagerBackendAdapter:
+    """Construct a cached NumPy `EagerBackendAdapter` without `typeclass_dict` for `_TfGraphEvalBackend`.
+
+    Returns:
+        EagerBackendAdapter: Cached NumPy eager adapter routing `evaluate_graph` through `execute_op`.
+    """
+    base = NumpyGenerator.get_eager_adapter()
+    fresh = StaticEagerBackendAdapter(
+        backend_name="tf_graph_eval",
+        ops=base.bound_operations(),
+        dtypes=base.bound_dtypes(),
+        submodules=base.bound_submodules(),
+    )
+    fresh._typeclass_dict = None
+    return fresh
+
+
+_TF_GRAPH_EVAL_ADAPTER: EagerBackendAdapter = _build_tf_graph_eval_adapter()
+
+
 class _TfGraphEvalBackend(NumpyGenerator):
     """NumPy graph interpreter backend adapter normalizing `ConvConfig` and ONNX op schemas."""
 
     @classmethod
+    def get_eager_adapter(cls) -> EagerBackendAdapter:
+        """Return cached `_TF_GRAPH_EVAL_ADAPTER` so `evaluate_graph` routes via `execute_op`.
+
+        Returns:
+            EagerBackendAdapter: Cached NumPy eager adapter with `typeclass_dict` cleared.
+        """
+        return _TF_GRAPH_EVAL_ADAPTER
+
+    @classmethod
     def execute_op(cls, op_type: str, *args: BackendArg, **kwargs: BackendArg) -> BackendArg:
-        """Execute an IR operation, unpacking `ConvConfig` and normalizing ONNX/TF schemas.
+        """Execute an IR operation, normalizing ONNX and TensorFlow op schemas for NumPy eager eval.
 
         Args:
             op_type: Canonical IR operation name.
@@ -115,10 +133,6 @@ class _TfGraphEvalBackend(NumpyGenerator):
         Returns:
             BackendArg: Computed array or scalar buffer.
         """
-        if op_type == "ConvGeneralDilated" and "config" in kwargs and len(args) == 2:
-            kw_conv = dict(kwargs)
-            cfg = kw_conv.pop("config")
-            return super().execute_op("ConvGeneralDilated", args[0], args[1], cfg, **kw_conv)
         if (
             op_type in ("Concat", "Concatenate")
             and len(args) >= 1
@@ -127,8 +141,6 @@ class _TfGraphEvalBackend(NumpyGenerator):
             return super().execute_op("Concatenate", builtins.list(args), **kwargs)
         if op_type == "BroadcastTo" and len(args) == 1 and "shape" in kwargs:
             return super().execute_op("BroadcastTo", args[0], kwargs["shape"])
-        if op_type == "Gather" and len(args) == 2:
-            return super().execute_op("Take", args[0], args[1], axis=kwargs.get("axis", 0))
         if op_type == "OneHot" and len(args) == 3:
             return super().execute_op("OneHot", args[0], args[1], **kwargs)
         if op_type == "NonZero":
@@ -160,45 +172,14 @@ class _TfGraphEvalBackend(NumpyGenerator):
             upd_flat = super().execute_op("Reshape", work_upd, (n_idx, *work_base_sh[1:]))
             scattered = super().execute_op("TensorScatterAdd", work_base, idx_2d, upd_flat)
             return super().execute_op("Moveaxis", scattered, 0, norm_ax) if need_move else scattered
-        if op_type == "Reshape" and "orig_in_shape" in kwargs:
-            kw_res = dict(kwargs)
-            orig_in = kw_res.pop("orig_in_shape")
-            x_arr = args[0]
-            if (
-                isinstance(x_arr, ArrayLikeProtocol)
-                and builtins.list(x_arr.shape) == kw_res.get("shape")
-                and builtins.list(x_arr.shape) != orig_in
-            ):
-                kw_res["shape"] = orig_in
-            return super().execute_op("Reshape", *args, **kw_res)
-        if op_type == "Cast" and "to" in kwargs and "dtype" not in kwargs:
-            kw_cast = dict(kwargs)
-            raw_to = kw_cast.pop("to")
-            to_code = (
-                int(raw_to)
-                if isinstance(raw_to, int) and not isinstance(raw_to, builtins.bool)
-                else 1
-            )
-            kw_cast["dtype"] = _ONNX_CODE_TO_DTYPE.get(to_code, "float32")
-            return super().execute_op("Cast", *args, **kw_cast)
-        if op_type in ("Squeeze", "Unsqueeze", "ExpandDims") and "axes" in kwargs:
-            kw_ax = dict(kwargs)
-            raw_sq_axes = kw_ax.pop("axes")
-            kw_ax["axis"] = (
-                builtins.tuple(int(a) if isinstance(a, int) else 0 for a in raw_sq_axes)
-                if isinstance(raw_sq_axes, (builtins.list, builtins.tuple))
-                else raw_sq_axes
-            )
-            target_sq_op = "Squeeze" if op_type == "Squeeze" else "ExpandDims"
-            return super().execute_op(target_sq_op, *args, **kw_ax)
-        if op_type.startswith("Reduce"):
+        if op_type.startswith("Reduce") or (
+            op_type in ("Sum", "Mean", "Max", "Min", "Prod") and len(args) == 1
+        ):
             kw_red = dict(kwargs)
-            if "axes" in kw_red and "axis" not in kw_red:
-                raw_axes = kw_red.pop("axes")
-                kw_red["axis"] = (
-                    builtins.tuple(int(a) if isinstance(a, int) else 0 for a in raw_axes)
-                    if isinstance(raw_axes, (builtins.list, builtins.tuple))
-                    else raw_axes
+            raw_ax_val = kw_red.get("axis")
+            if isinstance(raw_ax_val, (builtins.list, builtins.tuple)):
+                kw_red["axis"] = builtins.tuple(
+                    int(a) if isinstance(a, int) else 0 for a in raw_ax_val
                 )
             if "keepdims" in kw_red:
                 kw_red["keepdims"] = builtins.bool(kw_red["keepdims"])
@@ -258,9 +239,9 @@ def to_dtype(x: DTypeLike | type | TensorOperand = None) -> _dtypes.DType:
     if isinstance(x, (_MscDType, type)) and x in lookup:
         return lookup[x]
     if isinstance(x, str):
-        normalized = x.strip().lower()
-        if normalized in lookup:
-            return lookup[normalized]
+        resolved = _dtypes.resolve_dtype_alias(x)
+        if resolved is not None:
+            return resolved
         raise TypeError(f"Cannot convert {x!r} to a TensorFlow DType.")
     if isinstance(x, type):
         raw_tp = str(x)
@@ -1503,6 +1484,15 @@ class Tensor:
             raise TypeError("Scalar tensor has no `len()`")
         return self.shape[0]
 
+    def _rebind_tensor(self, new_tensor: ml_switcheroo_compiler.Tensor) -> None:
+        """Rebind `self._tensor` directly and clear cached traced node identifiers.
+
+        Args:
+            new_tensor: Replacement compiler `Tensor` (concrete or symbolic `ProxyTensor`).
+        """
+        self._tensor = new_tensor
+        self._traced_node_ids.clear()
+
 
 class _ValueDescriptor:
     """Descriptor exposing `Variable.value` as a callable `Variable` on both class and instances."""
@@ -1579,6 +1569,9 @@ class Variable(Tensor):
         self._explicit_shape: ShapeTuple | None = (
             ensure_shape_tuple(shape) if shape is not None else None
         )
+        self._on_eager_rebind: (
+            Callable[[ml_switcheroo_compiler.Tensor, ml_switcheroo_compiler.Tensor], None] | None
+        ) = None
         if _ACTIVE_MODULE_STACK:
             _ACTIVE_MODULE_STACK[-1]._register_variable(self)
 
@@ -1629,13 +1622,16 @@ class Variable(Tensor):
 
     value = _ValueDescriptor()
 
-    def _rebind_tensor(self, new_tensor: ml_switcheroo_compiler.Tensor) -> None:
-        """Rebind `self._tensor` directly without emitting traced state mutation nodes.
+    def _rebind_and_sync_eager(self, new_tensor: ml_switcheroo_compiler.Tensor) -> None:
+        """Rebind `self._tensor` in eager mode and synchronize any linked hybrid Keras layer slot.
 
         Args:
-            new_tensor: Replacement compiler `Tensor` (concrete or symbolic `ProxyTensor`).
+            new_tensor: Replacement concrete compiler `Tensor`.
         """
-        self._tensor = new_tensor
+        old_tensor = self._tensor
+        self._rebind_tensor(new_tensor)
+        if self._on_eager_rebind is not None and old_tensor is not None:
+            self._on_eager_rebind(old_tensor, new_tensor)
 
     def _emit_traced_state_op(
         self,
@@ -1836,7 +1832,7 @@ class Variable(Tensor):
         target_val: Tensor | TensorOperand = (
             self._constraint(_wrap_tensor(value)) if self._constraint is not None else value
         )
-        self._rebind_tensor(_to_tensor(target_val, dtype=self.dtype))
+        self._rebind_and_sync_eager(_to_tensor(target_val, dtype=self.dtype))
         return self if read_value else Tensor(self._tensor)
 
     def assign_add(
@@ -1867,7 +1863,7 @@ class Variable(Tensor):
             if self._constraint is not None
             else added
         )
-        self._rebind_tensor(final_t)
+        self._rebind_and_sync_eager(final_t)
         return self if read_value else Tensor(self._tensor)
 
     def assign_sub(
@@ -1900,7 +1896,7 @@ class Variable(Tensor):
             if self._constraint is not None
             else subbed
         )
-        self._rebind_tensor(final_t)
+        self._rebind_and_sync_eager(final_t)
         return self if read_value else Tensor(self._tensor)
 
     def _scatter_op(
@@ -1946,7 +1942,7 @@ class Variable(Tensor):
         if _tracer.is_tracing and _tracer.active_graph is not None:
             self._emit_traced_state_op("Assign", scattered_t, _tracer.active_graph)
         else:
-            self._rebind_tensor(scattered_t)
+            self._rebind_and_sync_eager(scattered_t)
         return self
 
     def scatter_nd_update(
