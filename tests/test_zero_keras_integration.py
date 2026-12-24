@@ -564,7 +564,7 @@ def test_cli_scripts_docstrings_function_coverage_and_lint_typing(tmp_path: Path
             CodecError(path=(), expected="file", actual_description="none", message="missing")
         ),
     ):
-        assert "tensorflow_v2.22.0.json" in check_api_parity._resolve_snapshot_file(None)
+        assert "tensorflow_v2.22.1.json" in check_api_parity._resolve_snapshot_file(None)
 
     fallback_env = check_api_parity._decode_snapshot_envelope(
         {"framework": "tensorflow", "version": "2.22.0", "categories": {}}

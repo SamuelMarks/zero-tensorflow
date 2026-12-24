@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import types
 from collections.abc import Sequence
 from pathlib import Path
@@ -775,10 +778,10 @@ def test_scripts_generate_api_snapshot(tmp_path: Path) -> None:
     with patch.object(
         generate_api_snapshot,
         "resolve_snapshot_path",
-        return_value=Err(SnapshotNotFoundFault(target="tensorflow_v2.22.0.json")),
+        return_value=Err(SnapshotNotFoundFault(target="tensorflow_v2.22.1.json")),
     ):
         assert (
-            "tensorflow_v2.22.0.json" in generate_api_snapshot._resolve_default_ecosystem_snapshot()
+            "tensorflow_v2.22.1.json" in generate_api_snapshot._resolve_default_ecosystem_snapshot()
         )
         assert "keras_v3.16.0.json" in generate_api_snapshot._resolve_default_keras_snapshot()
 
@@ -1005,6 +1008,50 @@ def test_ci_workflow_configuration() -> None:
     assert "[tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]" in pyproject
     assert "[tool.uv.sources]" not in pyproject
     assert "../zero-keras" not in pyproject
+
+
+def test_standalone_cli_scripts_without_pythonpath(tmp_path: Path) -> None:
+    """Verify `scripts/*.py` execute directly as standalone CLI files without `PYTHONPATH`.
+
+    Args:
+        tmp_path: Temporary directory fixture for isolated `rebuild_init.py` execution.
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+    parity_proc = subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "check_api_parity.py"), "--check"],
+        cwd=str(repo_root),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert parity_proc.returncode == 0, parity_proc.stderr or parity_proc.stdout
+    assert "API Parity check passed." in parity_proc.stdout
+
+    rebuild_api_proc = subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "rebuild_api.py")],
+        cwd=str(repo_root),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rebuild_api_proc.returncode == 0, rebuild_api_proc.stderr or rebuild_api_proc.stdout
+
+    dummy_src = tmp_path / "src" / "zero_tensorflow"
+    dummy_src.mkdir(parents=True)
+    (dummy_src / "math_ops.py").write_text("x: int = 1\n", encoding="utf-8")
+    rebuild_init_proc = subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "rebuild_init.py")],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rebuild_init_proc.returncode == 0, rebuild_init_proc.stderr or rebuild_init_proc.stdout
 
 
 def test_lint_typing_entrypoint() -> None:

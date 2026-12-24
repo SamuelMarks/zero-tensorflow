@@ -5,8 +5,12 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TypeAlias
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from scripts.generate_api_snapshot import build_in_memory_tf_api_tree
 

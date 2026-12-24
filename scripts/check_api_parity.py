@@ -14,6 +14,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TypeAlias
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 import zero_tensorflow as ztf
 from scripts.generate_api_snapshot import build_in_memory_tf_api_tree
 from zero_tensorflow._typing import TensorOperand
@@ -310,20 +312,20 @@ def check_signature_parity(
 
 
 def _resolve_snapshot_file(cache_path: str | None = None) -> str:
-    """Resolve `tensorflow_v2.22.0.json` prioritizing the installed `ml-ecosystem-snapshots` `v0.0.11` wheel.
+    """Resolve `tensorflow_v2.22.1.json` prioritizing the installed `ml-ecosystem-snapshots` `v0.0.11` wheel.
 
     Args:
         cache_path: Optional explicit path override to a `tensorflow_v*.json` snapshot file.
 
     Returns:
-        str: Resolved filesystem path to `tensorflow_v2.22.0.json`.
+        str: Resolved filesystem path to the `tensorflow_v2.22*.json` snapshot file.
     """
     if cache_path is not None:
         return cache_path
-    pkg_res = resolve_snapshot_path("tensorflow_v2.22.0.json")
+    pkg_res = resolve_snapshot_path("tensorflow_v2.22")
     if isinstance(pkg_res, Ok):
         return str(pkg_res.value)
-    return os.path.expanduser("~/.cache/ml_ecosystem_snapshots/tensorflow_v2.22.0.json")
+    return os.path.expanduser("~/.cache/ml_ecosystem_snapshots/tensorflow_v2.22.1.json")
 
 
 _resolve_v005_snapshot_file = _resolve_snapshot_file
@@ -333,7 +335,7 @@ def _decode_snapshot_envelope(raw_data: JsonValue) -> SnapshotEnvelope:
     """Decode `raw_data` into a `SnapshotEnvelope` using `SNAPSHOT_ENVELOPE_JSON_CODEC`.
 
     Args:
-        raw_data: Parsed JSON payload from `tensorflow_v2.22.0.json`.
+        raw_data: Parsed JSON payload from `tensorflow_v2.22.1.json`.
 
     Returns:
         SnapshotEnvelope: Validated snapshot envelope.
@@ -428,7 +430,7 @@ def verify_snapshot_ref(
 
     Args:
         root: Root `zero_tensorflow` module.
-        ref: Hydrated `GhostRef` specification from `tensorflow_v2.22.0.json`.
+        ref: Hydrated `GhostRef` specification from `tensorflow_v2.22.1.json`.
 
     Returns:
         list[str]: List of violation descriptions (empty if compliant).
@@ -501,7 +503,7 @@ def check_snapshot_minimum_compliance(
 
     Args:
         ztf_obj: `zero_tensorflow` root module to validate.
-        ecosystem_snapshot_path: Optional path override to `tensorflow_v2.22.0.json`.
+        ecosystem_snapshot_path: Optional path override to `tensorflow_v2.22.1.json`.
         todo_plan_path: Optional path to a `TODO_PLAN.md` file when explicitly tracking unchecked items.
 
     Returns:

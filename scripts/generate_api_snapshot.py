@@ -897,15 +897,15 @@ def build_api_from_ecosystem_snapshot(
 
 
 def _resolve_default_ecosystem_snapshot() -> str:
-    """Resolve `tensorflow_v2.22.0.json` prioritizing the installed `ml-ecosystem-snapshots` `v0.0.11` wheel.
+    """Resolve `tensorflow_v2.22.1.json` prioritizing the installed `ml-ecosystem-snapshots` `v0.0.11` wheel.
 
     Returns:
-        str: Resolved filesystem path to `tensorflow_v2.22.0.json` (or cache fallback path).
+        str: Resolved filesystem path to `tensorflow_v2.22.1.json` (or cache fallback path).
     """
-    pkg_res = resolve_snapshot_path("tensorflow_v2.22.0.json")
+    pkg_res = resolve_snapshot_path("tensorflow_v2.22")
     if isinstance(pkg_res, Ok):
         return str(pkg_res.value)
-    return os.path.expanduser("~/.cache/ml_ecosystem_snapshots/tensorflow_v2.22.0.json")
+    return os.path.expanduser("~/.cache/ml_ecosystem_snapshots/tensorflow_v2.22.1.json")
 
 
 def _resolve_default_keras_snapshot() -> str:
@@ -927,7 +927,7 @@ def build_in_memory_tf_api_tree(
     """Synthesize the complete TensorFlow + delegated Keras namespace tree purely in memory.
 
     Args:
-        ecosystem_snapshot_path: Optional override path to `tensorflow_v2.22.0.json`.
+        ecosystem_snapshot_path: Optional override path to `tensorflow_v2.22.1.json`.
         keras_snapshot_path: Optional override path to `keras_v3.16.0.json`.
 
     Returns:
